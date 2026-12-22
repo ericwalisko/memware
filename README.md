@@ -105,7 +105,8 @@ Transcript recall is what backfill gives you immediately, and it is where most o
 Requires the `memware` CLI on your `PATH` (see [Install](#install)). Hooks:
 a `SessionStart` hook catches up any session whose `SessionEnd` was skipped (some environments force-kill Claude Code — a worktree manager may `SIGKILL` it — and a kill cannot run `SessionEnd`); a second one injects `memware digest`, a short block with this project's recent sessions and beliefs and a line pointing at `recall`; `SessionEnd`/`PreCompact` sync the transcript into the index; an optional `UserPromptSubmit`
 hook injects the handful of beliefs whose subject the prompt names, each with the date it was
-recorded (beliefs only — transcript search is on demand through the MCP tools). Neither block
+recorded, leaving out a belief from another project that shares only one of this project's
+ordinary words with the prompt (beliefs only — transcript search is on demand through the MCP tools). Neither block
 injects a derived measurement, moving version or status, or a version the project's manifest
 overrules; `memware beliefs --stale` lists what they leave out. Set `MEMWARE_DB` to move the
 store. Start a session with `MEMWARE_NO_CAPTURE=1` to keep it out of the index and the backup
@@ -253,8 +254,8 @@ TypeSafe does with the data is set by [its terms](https://docs.typesafe.ai/legal
 
 Two kinds of turn are never sent:
 
-- **A turn nobody typed:** a background task's notification, or a hook that fires inside a
-  subagent. memware injects nothing on one, with the filter on or off
+- **A turn nobody typed:** a background task's notification, another session's message, or a hook
+  that fires inside a subagent. memware injects nothing on one, with the filter on or off
   ([turns nobody typed](docs/integrations.md#turns-nobody-typed)).
 - **A session memware keeps out of its store:** `MEMWARE_NO_CAPTURE=1`, the no-capture list, a
   `capture.exclude` glob, or an ignore marker in the prompt.

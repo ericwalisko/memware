@@ -6,7 +6,43 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-22
+
+### Upgrade notes
+- **If `derive` had stalled, it catches up.** Run `memware stats` after upgrading: "turns not yet
+  derived" should fall after the next run. The first run may be a large one.
+- **The Claude Code plugin's `garden` skill needs this release's `memware`.** Update both the CLI
+  and the plugin; RELEASING.md has the deploy steps.
+
+### Added
+- **`garden` measures injection with the relevance filter off.** Claude Code records what the
+  prompt hook adds to each prompt in the session transcript. The new `memware injections` reads
+  it back: each injected fact, paired with the prompt a person typed and matched to its belief
+  (superseded and retracted ones included). It writes nothing, reads interactive sessions only
+  (headless entrypoints are skipped, as `derive` skips them), and leaves out what memware keeps
+  out of its store. Counts by default; `--jsonl` prints one line per fact, with its text.
+  - **The garden skill reads both sources.** Prompts the filter never scored come from the
+    transcripts and are labeled like any other pair; a prompt in the relevance log is read from
+    the log. `health` reports a `transcripts` block, and `score` a `sources` split.
+  - **With the filter off,** a cycle measures memware's own picks, lists the beliefs that keep
+    arriving as noise, and can propose a lower `inject.k` (`replay_k`: the same objective,
+    held-out check and damping, on one axis, downward only). It never proposes a threshold or
+    pool from these pairs, which carry no score, and says so; shadow mode stays how to tune
+    those.
+  - A message sent while the agent was working is paired with itself, not with the prompt that
+    began the turn. A block that may have lost a repeated line (see below) is labeled but not
+    used to replay a smaller `k`, because its ranks have closed up.
+  - The skill now needs a `memware` with `injections`; with an older one, `health` reports
+    `transcripts.read: false` and the cycle runs on the log alone, as before.
+
 ### Changed
+- **The prompt hook prints each belief once per context.** Claude Code keeps a hook's output in the
+  conversation, so a repeat told the model nothing new. The hook now reads the session's transcript
+  and leaves out lines it has printed since the last compaction. Nothing is stored, and there is
+  no setting. See [once per context](docs/integrations.md#once-per-context).
+- **The prompt hook injects nothing on another session's message.** Claude Code submits a
+  subagent's report, or a message sent between sessions, as a prompt. Nobody typed it, so it is now
+  treated like a background task's notification, whether it opens a turn or arrives during one.
 - **`memware derive` on the Claude Code provider now passes `--effort low`.** Claude Haiku 5.5,
   what `--model haiku` runs from Claude Code 2.1.293, thinks adaptively and no longer stops at
   `MAX_THINKING_TOKENS=0`; without the flag a spawn ran at your Claude Code account's default
@@ -15,6 +51,67 @@ All notable changes to this project are documented here. The format follows
   facts. Set another level with `memware derive --effort <level>`, `memware config
   derive.effort <level>` or `MEMWARE_DERIVE_EFFORT`. A `claude` that does not list `--effort`
   is spawned without it. `MAX_THINKING_TOKENS=0` stays for older models.
+- **The prompt hook and the digest leave out more stale beliefs.** Each class reads a few more
+  shapes that only ever describe a snapshot:
+  - **Status:** a tracker key written in capitals names one ticket (`ABC-12 | status | …`),
+    except standards such as `UTF-8`, `SHA-256` and `PEP-8`. Paused, on hold, to do and code
+    review count as status words.
+  - **Measurement:** a percentage under a rate that observes (`fill rate | 99.8%`, error, hit,
+    failure rate…) counts, and a rate someone sets (`tax rate`, `dropout rate`) does not. A
+    count written as a word counts too (`blocked cards | six`).
+  - **Contradicted:** inside a project, a belief about the package's own version counts with a
+    note in parentheses after the version, with an install location before the version noun
+    (`uv tool version`), or with a place or a time after it (`version in hermes pypi`,
+    `version before update`). Another tool's version (`uv version`, `ruff version`) is never
+    compared.
+
+  Nothing is retracted: a left-out belief stays in `memware beliefs`, recall and the MCP tools,
+  marked. `memware beliefs --stale` lists what your store now leaves out.
+
+### Fixed
+- **`memware derive` no longer restarts itself through its own `claude -p`.** The child
+  derive spawns loads your plugins, memware's among them. Its session-start hook ran
+  `memware derive --auto --if-stale 24`, and a run refused on a usage limit saved no state,
+  so once the parent released its lock the child's derive found the store still stale,
+  spawned a child of its own, and so on: one spawn every few seconds until the limit lifted.
+  With the relevance filter on, the child's prompt hook also sent every batch to the
+  filter's endpoint; one such chain sent the same batch 7,424 times in a day. Two
+  independent guards, either of which stops the chain:
+  - The child runs with `MEMWARE_HOOKS_OFF=1` (new): every hook-shaped invocation
+    (`--from-hook`, `--auto`, `--if-stale`, the bare catch-up `sync`) exits 0 and does
+    nothing, so the child starts no derive, sync or backup, injects no context into the
+    extraction prompt and calls no relevance filter. `MEMWARE_NO_CAPTURE=1` is set beside
+    it, so an older `memware` on the child's PATH still keeps it out of the store and off the
+    filter. A command a person types is unaffected.
+  - A failed `--apply` run records `last_failure` and `last_error` (the error's class only)
+    in the state file, and a run with `--if-stale` waits an hour after one (never longer
+    than its own `--if-stale` window). Watermark, `runs` and `last_run` are untouched; a
+    success clears the record. A config error (no `claude`, a bad setting) is not recorded:
+    it costs nothing to repeat. `memware stats` shows "derive last failure", and its
+    `--json` gains `last_failure`, `last_failure_age_hours` and `last_error`.
+- **`current pull request | #18` and `current merge request | !7` are now stale, as `current pr`
+  already was.** The qualifier `request` vetoed them as settings before the pointer rule ran, so
+  the spelled-out forms the 0.11.0 notes promise never took effect, and a merge request named
+  `!7` was never recognised at all. `request` no longer counts as a qualifier inside "pull
+  request" and "merge request" (it still does in `request timeout` or `max open requests`), and a
+  value of `!N` counts as naming the one in flight. `memware beliefs --explain` names the rule.
+- **The prompt hook no longer injects a belief from another project's world on one ordinary
+  word.** The subject rule lets one shared word through when it reads as rare across all your
+  conversations, and an ordinary word the index stores as a stem ("decision") always reads as
+  rare. So a fact derived in one project could reach a prompt in an unrelated one, whatever it
+  was about. A belief derived in a Claude Code session outside the current project is now left
+  out when its subject shares exactly one word with the prompt, that word is ordinary here (in
+  more than 2% of this project's indexed passages), and none of the subject's other words appears
+  in any of them. A word this project seldom uses still carries a belief from elsewhere ("the
+  digware app", asked from another repository), and two shared words always do. Beliefs from
+  this project or a live worktree of it, beliefs a person stated or confirmed, Hermes sessions,
+  untraceable sources and projects with fewer than 300 indexed passages keep today's behaviour.
+  Hermes `prefetch`, the digest, recall and the MCP tools are unchanged. See
+  [docs/relevance-calibration.md](docs/relevance-calibration.md#beliefs-from-another-project).
+- **A model reply that mentions a usage or rate limit no longer aborts `memware derive`.** The
+  check for a usage-limit notice also read a successful reply, so one fact about rate limits in
+  the batch stopped the run, saved nothing, and stopped the next run at the same place. Only
+  stderr, or the output of a call that failed, is read as a notice now.
 
 ## [0.11.0] - 2026-10-01
 

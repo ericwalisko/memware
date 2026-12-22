@@ -1,4 +1,4 @@
-.TH MEMWARE 1 "2026-10-01" "memware 0.11.0" "User Commands"
+.TH MEMWARE 1 "2026-12-22" "memware 0.12.0" "User Commands"
 .SH NAME
 memware \- local, model\-free memory for AI agents: transcript recall and a bi\-temporal belief ledger
 .SH SYNOPSIS
@@ -105,6 +105,16 @@ Emit the beliefs whose subject the prompt names, each with the date it was recor
 prompt\-time injection. Hook\-friendly. It leaves out what
 .B beliefs \-\-stale
 lists.
+.TP
+.B injections
+What the prompt hook injected, read back from Claude Code's transcripts: each injected fact
+paired with the prompt a person typed and the belief it came from. Counts by default; with
+.BR \-\-jsonl ,
+one JSON line per fact, with its prompt and fact text. Interactive sessions only, and what
+memware keeps out of its store is left out. Writes nothing. The garden skill reads it. Flags:
+.BI "\-\-days " N ,
+.BI "\-\-transcript\-src " DIR ,
+.BR \-\-jsonl .
 .TP
 .B notice
 Print what
@@ -433,6 +443,22 @@ in a session's environment to keep it out of the index and the backup mirror. Ea
 that runs in the session adds its transcript to
 .IR <home>/no-capture.txt ,
 which every sync and backup honours; a session that runs no memware hook cannot be recognised.
+.TP
+.B MEMWARE_HOOKS_OFF
+Set to
+.B 1
+by
+.B memware derive
+in the environment of the
+.B claude \-p
+it spawns. Every hook-shaped invocation
+.RB ( \-\-from\-hook ,
+.BR \-\-auto ,
+.BR \-\-if\-stale ,
+a bare
+.BR sync )
+then exits 0 and does nothing, so memware's hooks in that child start no derive, sync or backup
+and inject nothing. A command a person types is unaffected.
 .TP
 .B MEMWARE_IGNORE_MARKERS
 Content signatures, separated by newlines or
