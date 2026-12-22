@@ -57,8 +57,8 @@ All notable changes to this project are documented here. The format follows
 - **The prompt hook and the digest leave out more stale beliefs.** Each class reads a few more
   shapes that only ever describe a snapshot:
   - **Status:** paused, on hold, to do and code review count as status words.
-  - **Measurement:** a percentage under a rate that observes (`fill rate | 99.8%`, error, hit,
-    failure rate…) counts, and a rate someone sets (`tax rate`, `dropout rate`) does not. A
+  - **Measurement:** a percentage under a rate that observes (`fill rate | 99.8%`, an error or
+    failure rate, a cache's hit rate…) counts, and a rate someone sets (`tax rate`, `dropout rate`) does not. A
     count written as a word counts too (`blocked cards | six`).
   - **Contradicted:** inside a project, a belief about the package's own version counts with a
     note in parentheses after the version, with an install location before the version noun

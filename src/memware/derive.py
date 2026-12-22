@@ -85,7 +85,6 @@ RELIABILITY = 0.5  # a machine read a transcript: below every human-stated belie
 POLICY = Policy.GATE_CONFLICTS
 
 MAX_SESSIONS = 60  # per run; a backlog drains over several runs
-CAPPED = " (capped); the next run reads on from there"
 MAX_REGIONS_PER_SESSION = 24
 MAX_CANDIDATES_PER_SESSION = 8
 MAX_REGION_CHARS = 1200  # a runaway "sentence" is a code block, not prose
@@ -916,9 +915,10 @@ def last_failure_age_hours(state: dict[str, Any]) -> float | None:
 
 
 def _record_success(sp: Path, state: dict[str, Any], head: int) -> None:
-    """Advance the watermark to ``head``, count the run and clear any recorded failure."""
+    """Advance the watermark to ``head``, count the run and clear any recorded failure. It never
+    goes back: a capped ``--since 0`` run ends far behind what earlier runs already read."""
     state.update(
-        watermark=head,
+        watermark=max(head, int(state["watermark"])),
         runs=state["runs"] + 1,
         last_run=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     )
@@ -1284,7 +1284,7 @@ def plan(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any]) -> int
         say("")
     print(f"sources     : {sources} (derive.sources)")
     print(f"turns       : {_counts_line(counts)}")
-    print(f"sessions    : {len(sessions)} with new turns{CAPPED if last is not None else ''}")
+    print(f"sessions    : {len(sessions)} with new turns{_capped(a, last)}")
     print(f"excerpts    : {len(gathered)}  ({sum(len(g[2]) for g in gathered):,} chars)")
     print(f"model calls : {-(-len(gathered) // chunk)}  ({len(gathered)} excerpts / chunk {chunk})")
     print(f"destination : {name}: {where}")
@@ -1292,6 +1292,15 @@ def plan(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any]) -> int
         print(f"not ready   : {why} — a run would exit {EXIT_CONFIG} and send nothing")
     say("watermark   : NOT advanced (plan)")
     return EXIT_OK
+
+
+def _capped(a: argparse.Namespace, last: int | None) -> str:
+    """What a run that left sessions out says about the rest."""
+    if last is None:
+        return ""
+    return " (capped); " + (
+        "the next run reads the rest" if a.since is None else f"--since {last} reads on"
+    )
 
 
 def _counts_line(counts: dict[str, int]) -> str:
@@ -1321,7 +1330,7 @@ def _run_locked(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any],
         say(f"watermark   : {watermark} -> {head} ({head - watermark} new turns)")
         say(f"sources     : {sources} (derive.sources)")
         say(f"turns       : {_counts_line({s: turns_since(conn, watermark, s) for s in SOURCES})}")
-        say(f"sessions    : {len(sessions)} with new turns{CAPPED if last is not None else ''}")
+        say(f"sessions    : {len(sessions)} with new turns{_capped(a, last)}")
         if not sessions:
             if a.apply:
                 _record_success(sp, state, head)
@@ -1356,6 +1365,7 @@ def _run_locked(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any],
             say(f"  {c['subject']} | {c['relation']} = {c['value']}")
             say(f"      valid_from {c['valid_from'] or '(now)'}  source {c['source']}")
 
+    before = int(state["watermark"])
     if a.apply:
         _record_success(sp, state, head)
 
@@ -1375,7 +1385,7 @@ def _run_locked(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any],
         f"excerpts    : {len(gathered)}  llm calls: {u.calls}  {u.prompt_tokens:,} in / {u.completion_tokens:,} out"
     )
     if a.apply:
-        say(f"watermark   : advanced to {head}")
+        say(f"watermark   : {'advanced to' if head >= before else 'stays at'} {max(head, before)}")
         say("review      : memware review list   (conflicts wait there, nothing was overwritten)")
     else:
         say("watermark   : NOT advanced (dry run)")

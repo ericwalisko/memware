@@ -558,6 +558,18 @@ def test_a_backlog_past_the_session_cap_is_read_over_several_runs(tmp_path, monk
     assert marks == [2, 4, 5]
 
 
+def test_a_capped_rerun_from_the_start_never_moves_the_watermark_back(
+    db, tmp_path, monkeypatch, capsys
+):
+    stub(monkeypatch, [[]], chunk=24)
+    state = tmp_path / "s.json"
+    md.save_state(state, {"watermark": 4, "runs": 1, "last_run": "2026-09-01T00:00:00Z"})
+    assert derive_once(db, tmp_path, "--since", "0", "--max-sessions", "1") == 0
+    out = capsys.readouterr().out
+    assert json.loads(state.read_text())["watermark"] == 4
+    assert "(capped); --since 2 reads on" in out and "stays at 4" in out
+
+
 def test_missing_claude_binary_is_a_config_error(db, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("PATH", str(tmp_path))  # nothing on it
     rc = main(["--db", db, "derive"])

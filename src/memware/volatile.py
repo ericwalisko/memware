@@ -25,14 +25,14 @@ counts only when the identifier names a setting (``export-schedule``, ``min_cove
 
 * **measurement**: a bare quantity (a count may be written as a word, "six") under a relation
   that is exactly progress, coverage or null rate; a percentage under a rate that observes
-  (error, failure, success, fill, hit, miss, match, pass, churn, bounce, conversion, crash, drop
-  or acceptance rate), never one someone sets ("tax rate", "dropout rate"); or one that is: a
+  (error, failure, success, fill, pass, churn, bounce, crash or acceptance rate, or a cache's hit
+  or miss rate), never one someone sets ("tax rate", "dropout rate"); or one that is: a
   count, total or "number of" over an accumulating noun (rows, records, tests, files, lines,
   commits, duplicates, accounts, users, downloads); a magnitude word or a comma-grouped number
   of 1,000 or more beside such a noun; an "N of M" figure over one, in the relation or as the
   subject's noun ("appointment rows"), or over a completion word ("backfilled", "passed"); or a
-  count of cards, tickets, issues or PRs ("open card count | 305", "blocked cards | 3", "decision
-  cards in queue | blocked count | six", where the relation holds only a count word and status
+  count of cards, tickets, issues or PRs ("open card count | 305", "blocked cards | 3", "review
+  tickets in backlog | blocked count | three", where the relation holds only a count word and status
   words). A requirement word in the relation ("must pass", "at least") makes the quantity a rule.
 * **moving version**: a version string under a version noun that the subject or relation calls
   current, latest, built, installed, deployed, released, or on main.
@@ -165,10 +165,12 @@ COMPLETION_WORDS = wordset(
     "passed failed done completed complete processed migrated backfilled removed deleted imported indexed remaining succeeded synced"
 )
 EXACT_MEASURES = frozenset({"progress", "coverage", "null rate", "test coverage", "code coverage"})
-READING_RATES = wordset("error failure success fill hit miss pass churn bounce crash acceptance")
+READING_RATES = wordset("error failure success fill pass churn bounce crash acceptance")
+_CACHE_RATES = wordset("hit miss")
 """What a rate observes: a percentage under "error rate" or "cache hit rate" is a reading. A rate
 someone sets ("tax rate", "dropout rate", "sample rate") is not on the list, and neither is one
-that can be either ("match rate", "conversion rate", "drop rate")."""
+that can be either ("match rate", "conversion rate", "drop rate"). A hit or miss rate is a reading
+only of a cache: a game sets its "critical hit rate"."""
 _MADE_RATES = wordset("injected simulated synthetic configured")
 """Words that make a rate one someone sets after all: "injected failure rate"."""
 _PERCENT = re.compile(r"^\s*(?:~|≈|about|around|roughly)?\s*\d+(?:\.\d+)?\s*%\s*$", re.I)
@@ -200,7 +202,8 @@ NUMBER_WORDS = {
         ]
     )
 }
-"""A count written as a word ("blocked cards | Six") reads as its numeral."""
+"""A count written as a word ("blocked cards | Six") reads as its numeral, over cards, tickets,
+issues or PRs in the plural only: "starting hand card count | seven" is a rule of a game."""
 
 _VERSION = re.compile(r"^v?\d+(?:\.\d+){1,3}(?:[-+.]?[0-9a-z]+(?:\.[0-9a-z]+)*)?$", re.I)
 VERSION_NOUNS = frozenset({"version", "versions", "release", "tag"})
@@ -381,7 +384,8 @@ def measurement_test(subject: str, relation: str, value: str) -> Test:
     """A quantity that no qualifier or requirement word vetoes, under a relation that is exactly
     progress, coverage or null rate, a percentage under a rate that observes, or a count,
     magnitude or N of M over what accumulates."""
-    value = NUMBER_WORDS.get(value.strip().lower(), value)
+    if WORK_ITEM_PLURAL & set(_tokens(f"{subject} {relation}")):  # a queue, not a hand of cards
+        value = NUMBER_WORDS.get(value.strip().lower(), value)
     if not _QUANTITY.match(value.strip()):
         return Test(MEASUREMENT, False, "the value is not a bare quantity")
     v = veto(subject, relation)
@@ -398,7 +402,10 @@ def measurement_test(subject: str, relation: str, value: str) -> Test:
     if (
         len(rel) >= 2
         and rel[-1] == "rate"
-        and rel[-2] in READING_RATES
+        and (
+            rel[-2] in READING_RATES
+            or (rel[-2] in _CACHE_RATES and "cache" in _tokens(f"{subject} {relation}"))
+        )
         and not set(rel) & _MADE_RATES
         and _PERCENT.match(value)
     ):
