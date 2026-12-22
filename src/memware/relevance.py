@@ -80,7 +80,8 @@ USAGE_NAME = "relevance-usage.jsonl"
 USD_PER_INPUT_TOKEN = 0.042 / 1_000_000  # jev-1.13 list price (2026-09); output tokens are free
 
 # The start of a turn submitted as a prompt although no person typed it: Claude Code's
-# background-task notification, and the notices Hermes's gateway runs a turn on when a background
+# background-task notification and its wrapper around another session's message (a subagent's
+# report, a message sent between sessions), and the notices Hermes's gateway runs a turn on when a background
 # process finishes, matches a watch pattern or reports a heartbeat, when an async delegation
 # finishes, or when a CLI session is handed off to a channel (hermes-agent
 # tools/process_registry*.py, gateway/run_notifications.py, gateway/run_startup.py). Each is the
@@ -89,6 +90,8 @@ USD_PER_INPUT_TOKEN = 0.042 / 1_000_000  # jev-1.13 list price (2026-09); output
 NOT_TYPED = re.compile(
     r"[\s﻿​-‍⁠]*"
     r"(?:<task-notification>"
+    r"|Another Claude session sent a message:\s*<(?:agent|cross-session)-message\b"
+    r"|<(?:agent|cross-session)-message\s[^>]*\bfrom="  # the same, delivered mid-turn: no sentence
     r"|\[IMPORTANT: (?:Background process "
     r"|\d+ background (?:processes|subagent delegations) completed"
     r"|Watch patterns disabled for process "
@@ -235,8 +238,8 @@ def fact(subject: str, relation: str, value: str) -> str:
 
 
 def typed(prompt: str, *, agent: bool = False) -> bool:
-    """False for a turn no person typed: a background task's notification (:data:`NOT_TYPED`),
-    or a hook fired inside a subagent (Claude Code's payload then carries ``agent_id``). Nobody
+    """False for a turn no person typed: a background task's notification or another
+    session's message (:data:`NOT_TYPED`), or a hook fired inside a subagent (Claude Code's payload then carries ``agent_id``). Nobody
     asked anything on such a turn, so the prompt hook and the Hermes provider inject nothing on
     it, whatever ``relevance.mode`` says."""
     return not agent and not NOT_TYPED.match(prompt)

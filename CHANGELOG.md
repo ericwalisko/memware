@@ -44,8 +44,16 @@ All notable changes to this project are documented here. The format follows
     success clears the record. A config error (no `claude`, a bad setting) is not recorded:
     it costs nothing to repeat. `memware stats` shows "derive last failure", and its
     `--json` gains `last_failure`, `last_failure_age_hours` and `last_error`.
+## [0.12.0] - 2026-12-22
 
 ### Changed
+- **The prompt hook prints each belief once per context.** Claude Code keeps a hook's output in the
+  conversation, so a repeat told the model nothing new. The hook now reads the session's transcript
+  and leaves out lines it has printed since the last compaction. Nothing is stored, and there is
+  no setting. See [once per context](docs/integrations.md#once-per-context).
+- **The prompt hook injects nothing on another session's message.** Claude Code submits a
+  subagent's report, or a message sent between sessions, as a prompt. Nobody typed it, so it is now
+  treated like a background task's notification, whether it opens a turn or arrives during one.
 - **`memware derive` on the Claude Code provider now passes `--effort low`.** Claude Haiku 5.5,
   what `--model haiku` runs from Claude Code 2.1.293, thinks adaptively and no longer stops at
   `MAX_THINKING_TOKENS=0`; without the flag a spawn ran at your Claude Code account's default
