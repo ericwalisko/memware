@@ -223,10 +223,14 @@ def injected(days: float | None) -> tuple[list[dict], dict]:
 
 def injected_prompts(days: float | None) -> dict[str, list[dict]]:
     """Per prompt, the facts its latest injected block held that match a belief, by rank. A
-    prompt is ``complete`` when every line of its block matched, so a smaller k can be replayed."""
+    prompt is ``complete`` when every line of its block matched and none can be missing from it,
+    so a smaller k can be replayed: the hook leaves out a line the session already holds, and
+    the ranks after it close up. A block as long as the cap lost nothing."""
     blocks: dict[tuple[str, str], list[dict]] = collections.defaultdict(list)
+    cap = relevance_settings()["k"]
     for r in injected(days)[0]:
         blocks[(r["prompt_id"], r["ts"])].append(r)
+        cap = max(cap, r["block"])  # blocks from before k was lowered
     out: dict[str, list[dict]] = {}
     for (pid, _), rs in sorted(blocks.items(), key=lambda kv: kv[0][1]):
         by_rank: dict[int, dict] = {}
@@ -238,7 +242,8 @@ def injected_prompts(days: float | None) -> dict[str, list[dict]]:
             if by_rank[k]["belief_id"] is not None
         ]
         if matched:
-            complete = len(matched) == rs[0]["block"]
+            whole = rs[0].get("whole", True) or rs[0]["block"] >= cap
+            complete = whole and len(matched) == rs[0]["block"]
             out[pid] = [r | {"complete": complete} for r in matched]
         else:
             out.pop(pid, None)

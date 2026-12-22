@@ -228,10 +228,8 @@ def test_explain_names_the_finding_rule_when_it_declines_a_belief(tmp_path, home
     assert code == 0 and json.loads(out) == []
 
 
-def test_explain_names_the_pointer_rule_for_a_current_pull_or_merge_request(
-    tmp_path, home, capsys
-):
-    """"request" in "pull request" and "merge request" is half of a noun, so ``--explain`` names
+def test_explain_names_the_pointer_rule_for_a_current_pull_or_merge_request(tmp_path, home, capsys):
+    """ "request" in "pull request" and "merge request" is half of a noun, so ``--explain`` names
     the same pointer rule it names for "current pr"; "request" as a real qualifier still vetoes."""
     cases = [
         ("memware", "current pr", "#18", "status", None),

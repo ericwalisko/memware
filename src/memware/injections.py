@@ -33,7 +33,7 @@ from pathlib import Path
 from memware.derive import HEADLESS_ENTRYPOINTS
 from memware.digest import CONTEXT_TITLE, belief_line
 from memware.ingest import default_skip_markers, kept_out_source
-from memware.relevance import fact, prompt_id, sent_prompt
+from memware.relevance import fact, prompt_id, sent_prompt, typed
 
 HOOK_RECORD = "hook_additional_context"
 HOOK_EVENT = "UserPromptSubmit"
@@ -53,6 +53,11 @@ class Injection:
     """Its place in the block, 0 first: the hook prints memware's ranking in order."""
     block: int
     """How many lines the block held."""
+    whole: bool
+    """Whether ``rank`` is surely the place memware ranked the line at. The hook leaves out a line
+    the context already holds (:mod:`memware.shown`), after the cut to k, so a later block may
+    have lost lines from its middle. A block is whole when nothing was in context yet, or when it
+    repeats a line that was: the memware that printed it left nothing out."""
     belief_id: int | None
     fact: str | None
     """The matched belief as the relevance filter phrases a candidate; None when unmatched."""
@@ -71,6 +76,7 @@ class Injection:
             "belief_id": self.belief_id,
             "rank": self.rank,
             "block": self.block,
+            "whole": self.whole,
             "prompt": self.prompt,
             "fact": self.fact,
         }
@@ -85,6 +91,7 @@ class Counts:
     lines: int = 0
     unmatched: int = 0
     no_prompt: int = 0
+    not_typed: int = 0
     by_file: dict[str, int] = field(default_factory=dict)
 
     def summary(self) -> dict[str, int]:
@@ -96,6 +103,7 @@ class Counts:
             "lines": self.lines,
             "lines_unmatched": self.unmatched,
             "blocks_without_prompt": self.no_prompt,
+            "blocks_on_untyped_turns": self.not_typed,
         }
 
 
@@ -161,7 +169,11 @@ def _typed_text(record: dict[str, object]) -> str | None:
     if record.get("type") != "user" or record.get("isMeta"):
         return None
     message = record.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
+    return _text(message.get("content") if isinstance(message, dict) else None)
+
+
+def _text(content: object) -> str | None:
+    """The text of a prompt's content; None when it holds none, or a tool result."""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -193,8 +205,9 @@ def _records(path: Path) -> list[dict[str, object]]:
 
 
 def _prompt_for(record: dict[str, object], by_uuid: dict[str, dict[str, object]]) -> str | None:
-    """The typed prompt a hook record answered: up its parent chain, past attachments and meta
-    records, to the first user record a person typed."""
+    """The prompt a hook record answered: up its parent chain, past attachments and meta records,
+    to the first user record a person typed. A message sent while the agent was working is not a
+    user record but a ``queued_command`` attachment, which holds the prompt itself."""
     seen = set()
     cur = record
     while True:
@@ -203,6 +216,11 @@ def _prompt_for(record: dict[str, object], by_uuid: dict[str, dict[str, object]]
             return None
         seen.add(parent)
         cur = by_uuid[parent]
+        att = cur.get("attachment")
+        if isinstance(att, dict) and att.get("type") == "queued_command":
+            return _text(att.get("prompt"))
+        if cur.get("type") == "assistant":
+            return None  # past the start of the turn
         if cur.get("type") == "user":
             text = _typed_text(cur)
             if text is not None:
@@ -216,7 +234,10 @@ def read_transcript(
 ) -> Iterator[Injection]:
     records = _records(path)
     by_uuid = {str(r["uuid"]): r for r in records if isinstance(r.get("uuid"), str)}
+    in_context: set[str] = set()
     for r in records:
+        if r.get("type") == "system" and r.get("subtype") == "compact_boundary":
+            in_context.clear()
         att = r.get("attachment")
         if r.get("type") != "attachment" or not isinstance(att, dict):
             continue
@@ -225,6 +246,9 @@ def read_transcript(
         lines = block_lines(att.get("content"))
         if lines is None:
             continue  # another hook's context
+        whole = not in_context or not in_context.isdisjoint(lines)
+        if not r.get("isSidechain"):
+            in_context.update(lines)
         ts = str(r.get("timestamp") or "")
         if since is not None and ts < since:
             continue
@@ -234,6 +258,9 @@ def read_transcript(
         prompt = _prompt_for(r, by_uuid)
         if prompt is None:
             counts.no_prompt += 1
+            continue
+        if not typed(prompt):  # injected by a memware from before the rule, or a later one's miss
+            counts.not_typed += 1
             continue
         if any(m in prompt for m in markers):
             continue
@@ -253,6 +280,7 @@ def read_transcript(
                 prompt_id=pid,
                 rank=rank,
                 block=len(lines),
+                whole=whole,
                 belief_id=None if b is None else int(b["id"]),
                 fact=None if b is None else fact(b["subject"], b["relation"], b["value"]),
             )

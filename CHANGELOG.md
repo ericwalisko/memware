@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-22
+
+### Upgrade notes
+- **If `derive` had stalled, it catches up.** Run `memware stats` after upgrading: "turns not yet
+  derived" should fall after the next run. The first run may be a large one.
+- **The Claude Code plugin's `garden` skill needs this release's `memware`.** Update both the CLI
+  and the plugin; RELEASING.md has the deploy steps.
+
 ### Added
 - **`garden` measures injection with the relevance filter off.** Claude Code records what the
   prompt hook adds to each prompt in the session transcript. The new `memware injections` reads
@@ -21,30 +29,11 @@ All notable changes to this project are documented here. The format follows
     held-out check and damping, on one axis, downward only). It never proposes a threshold or
     pool from these pairs, which carry no score, and says so; shadow mode stays how to tune
     those.
+  - A message sent while the agent was working is paired with itself, not with the prompt that
+    began the turn. A block that may have lost a repeated line (see below) is labeled but not
+    used to replay a smaller `k`, because its ranks have closed up.
   - The skill now needs a `memware` with `injections`; with an older one, `health` reports
     `transcripts.read: false` and the cycle runs on the log alone, as before.
-### Fixed
-- **`memware derive` no longer restarts itself through its own `claude -p`.** The child
-  derive spawns loads your plugins, memware's among them. Its session-start hook ran
-  `memware derive --auto --if-stale 24`, and a run refused on a usage limit saved no state,
-  so once the parent released its lock the child's derive found the store still stale,
-  spawned a child of its own, and so on: one spawn every few seconds until the limit lifted.
-  With the relevance filter on, the child's prompt hook also sent every batch to the
-  filter's endpoint; one such chain sent the same batch 7,424 times in a day. Two
-  independent guards, either of which stops the chain:
-  - The child runs with `MEMWARE_HOOKS_OFF=1` (new): every hook-shaped invocation
-    (`--from-hook`, `--auto`, `--if-stale`, the bare catch-up `sync`) exits 0 and does
-    nothing, so the child starts no derive, sync or backup, injects no context into the
-    extraction prompt and calls no relevance filter. `MEMWARE_NO_CAPTURE=1` is set beside
-    it, so an older `memware` on the child's PATH still keeps it out of the store and off the
-    filter. A command a person types is unaffected.
-  - A failed `--apply` run records `last_failure` and `last_error` (the error's class only)
-    in the state file, and a run with `--if-stale` waits an hour after one (never longer
-    than its own `--if-stale` window). Watermark, `runs` and `last_run` are untouched; a
-    success clears the record. A config error (no `claude`, a bad setting) is not recorded:
-    it costs nothing to repeat. `memware stats` shows "derive last failure", and its
-    `--json` gains `last_failure`, `last_failure_age_hours` and `last_error`.
-## [0.12.0] - 2026-12-22
 
 ### Changed
 - **The prompt hook prints each belief once per context.** Claude Code keeps a hook's output in the
@@ -80,14 +69,32 @@ All notable changes to this project are documented here. The format follows
   marked. `memware beliefs --stale` lists what your store now leaves out.
 
 ### Fixed
+- **`memware derive` no longer restarts itself through its own `claude -p`.** The child
+  derive spawns loads your plugins, memware's among them. Its session-start hook ran
+  `memware derive --auto --if-stale 24`, and a run refused on a usage limit saved no state,
+  so once the parent released its lock the child's derive found the store still stale,
+  spawned a child of its own, and so on: one spawn every few seconds until the limit lifted.
+  With the relevance filter on, the child's prompt hook also sent every batch to the
+  filter's endpoint; one such chain sent the same batch 7,424 times in a day. Two
+  independent guards, either of which stops the chain:
+  - The child runs with `MEMWARE_HOOKS_OFF=1` (new): every hook-shaped invocation
+    (`--from-hook`, `--auto`, `--if-stale`, the bare catch-up `sync`) exits 0 and does
+    nothing, so the child starts no derive, sync or backup, injects no context into the
+    extraction prompt and calls no relevance filter. `MEMWARE_NO_CAPTURE=1` is set beside
+    it, so an older `memware` on the child's PATH still keeps it out of the store and off the
+    filter. A command a person types is unaffected.
+  - A failed `--apply` run records `last_failure` and `last_error` (the error's class only)
+    in the state file, and a run with `--if-stale` waits an hour after one (never longer
+    than its own `--if-stale` window). Watermark, `runs` and `last_run` are untouched; a
+    success clears the record. A config error (no `claude`, a bad setting) is not recorded:
+    it costs nothing to repeat. `memware stats` shows "derive last failure", and its
+    `--json` gains `last_failure`, `last_failure_age_hours` and `last_error`.
 - **`current pull request | #18` and `current merge request | !7` are now stale, as `current pr`
   already was.** The qualifier `request` vetoed them as settings before the pointer rule ran, so
   the spelled-out forms the 0.11.0 notes promise never took effect, and a merge request named
   `!7` was never recognised at all. `request` no longer counts as a qualifier inside "pull
   request" and "merge request" (it still does in `request timeout` or `max open requests`), and a
   value of `!N` counts as naming the one in flight. `memware beliefs --explain` names the rule.
-
-### Fixed
 - **The prompt hook no longer injects a belief from another project's world on one ordinary
   word.** The subject rule lets one shared word through when it reads as rare across all your
   conversations, and an ordinary word the index stores as a stem ("decision") always reads as
@@ -101,6 +108,10 @@ All notable changes to this project are documented here. The format follows
   untraceable sources and projects with fewer than 300 indexed passages keep today's behaviour.
   Hermes `prefetch`, the digest, recall and the MCP tools are unchanged. See
   [docs/relevance-calibration.md](docs/relevance-calibration.md#beliefs-from-another-project).
+- **A model reply that mentions a usage or rate limit no longer aborts `memware derive`.** The
+  check for a usage-limit notice also read a successful reply, so one fact about rate limits in
+  the batch stopped the run, saved nothing, and stopped the next run at the same place. Only
+  stderr, or the output of a call that failed, is read as a notice now.
 
 ## [0.11.0] - 2026-10-01
 

@@ -230,7 +230,7 @@ def test_a_count_fts5_refuses_keeps_todays_behaviour(tmp_path):
     here = tmp_path / "claude" / "projects" / "here"
     for i in range(scope.MIN_PASSAGES):
         conn.execute(
-            "INSERT INTO turn VALUES (?, 'h', ?, 'claude-code')", (i + 2, f"{here}/h.jsonl")
+            "INSERT INTO turn VALUES (?, 'h', ?, 'claude-code')", (i + 2, str(here / "h.jsonl"))
         )
         conn.execute("INSERT INTO passage VALUES (?, ?)", (i + 1, i + 2))
     sc = scope.ProjectScope(conn, [here])

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from memware.cli import main
-from memware.digest import belief_line
+from memware.digest import CONTEXT_TITLE, belief_line
 from memware.injections import block_lines, scan
 from memware.ledger import Policy, assert_belief, retract
 from memware.relevance import prompt_id, sent_prompt
@@ -189,3 +189,70 @@ def test_cli_reads_the_configured_transcript_source(ledger, tmp_path, capsys, mo
     )
     assert main(["--db", str(tmp_path / "m.db"), "injections"]) == 0
     assert json.loads(capsys.readouterr().out)["pairs"] == 1
+
+
+def _records(path: Path, records: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    base = {"sessionId": "s", "entrypoint": "cli", "timestamp": TS}
+    path.write_text("\n".join(json.dumps(base | r) for r in records) + "\n", encoding="utf-8")
+
+
+def _mid_turn(prompt: object, injected: str) -> list[dict]:
+    """A message that arrives while the agent works: a ``queued_command`` attachment after a tool
+    result, then the hook's record. No user record holds the message."""
+    result = [{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]
+    hook = {
+        "type": "hook_additional_context",
+        "hookEvent": "UserPromptSubmit",
+        "content": [f"{CONTEXT_TITLE}\n{injected}"],
+    }
+    queued = {"type": "queued_command", "commandMode": "prompt", "prompt": prompt}
+    rows = [
+        {"type": "user", "message": {"role": "user", "content": "the prompt that began the turn"}},
+        {"type": "assistant", "message": {"role": "assistant", "content": []}},
+        {"type": "user", "message": {"role": "user", "content": result}},
+        {"type": "attachment", "attachment": queued},
+        {"type": "attachment", "attachment": hook},
+    ]
+    return [
+        r | {"uuid": f"u{i}", "parentUuid": f"u{i - 1}" if i else None} for i, r in enumerate(rows)
+    ]
+
+
+@pytest.mark.parametrize("prompt", ["also the api?", [{"type": "text", "text": "also the api?"}]])
+def test_a_message_sent_mid_turn_is_paired_with_itself(ledger, tmp_path, prompt):
+    s, ids, old = ledger
+    _records(tmp_path / "p" / "s.jsonl", _mid_turn(prompt, old["port"]))
+    found, counts = scan(s.conn, tmp_path / "p")
+    assert [(i.prompt, i.belief_id) for i in found] == [("also the api?", ids["port"])]
+    assert counts.no_prompt == 0
+
+
+def test_an_injection_on_another_sessions_message_is_not_a_typed_prompts(ledger, tmp_path):
+    s, _, old = ledger
+    _records(tmp_path / "p" / "s.jsonl", _mid_turn('<agent-message from="a">\nhi', old["port"]))
+    found, counts = scan(s.conn, tmp_path / "p")
+    assert found == [] and counts.not_typed == 1
+
+
+def test_a_block_is_whole_only_when_no_line_can_have_been_left_out(ledger, tmp_path):
+    """The hook drops a line already in context, so a later block's ranks may be squeezed."""
+    s, _, old = ledger
+    path = tmp_path / "p" / "s.jsonl"
+    write_hook_transcript(
+        path,
+        "s",
+        [
+            (TS, "first", [old["port"]]),
+            (TS, "second", [old["region"]]),  # may have lost the port line
+            (TS, "third", [old["region"], old["retracted"]]),  # repeats: nothing was dropped
+        ],
+    )
+    whole = {i.prompt: i.whole for i in scan(s.conn, tmp_path / "p")[0]}
+    assert whole == {"first": True, "second": False, "third": True}
+
+    rows = path.read_text(encoding="utf-8").splitlines()
+    cut = next(n for n, r in enumerate(rows) if '"second"' in r)
+    rows.insert(cut, json.dumps({"type": "system", "subtype": "compact_boundary"}))
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    assert {i.prompt: i.whole for i in scan(s.conn, tmp_path / "p")[0]}["second"] is True

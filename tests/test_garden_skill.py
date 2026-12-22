@@ -386,6 +386,17 @@ def test_off_mode_cycle_lowers_k_and_never_proposes_a_threshold(garden, capsys):
     assert settings(again) == {"inject.k": (5, 4)}
 
 
+def test_a_block_that_may_have_lost_a_line_is_labeled_but_not_replayed(garden, monkeypatch):
+    def rows(pid, n, whole):
+        row = {"prompt_id": pid, "ts": pid, "belief_id": 1, "block": n, "whole": whole}
+        return [row | {"rank": i, "pair_id": f"{pid}:{i}"} for i in range(n)]
+
+    blocks = rows("first", 2, True) + rows("later", 2, False) + rows("full", 6, False)
+    monkeypatch.setattr(garden, "injected", lambda days: (blocks, {"read": True}))
+    got = {pid: rs[0]["complete"] for pid, rs in garden.injected_prompts(None).items()}
+    assert got == {"first": True, "later": False, "full": True}
+
+
 def test_a_prompt_the_filter_scored_is_read_from_the_log_not_the_transcripts(garden, capsys):
     write_injections(n_prompts=5)
     scored = {next(iter(garden.injected_prompts(None)))}

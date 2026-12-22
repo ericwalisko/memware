@@ -84,7 +84,7 @@ def test_the_veto_reads_an_identifier_in_the_subject_as_a_name(subject, relation
     ],
 )
 def test_a_current_pull_or_merge_request_is_a_moving_pointer(relation, value):
-    """"request" is a qualifier, but not inside "pull request" or "merge request": the veto
+    """ "request" is a qualifier, but not inside "pull request" or "merge request": the veto
     dropped those phrases' second word, so the pointer rule never ran. GitLab names a merge
     request ``!N``."""
     assert v.classify("memware", relation, value) == v.STATUS
