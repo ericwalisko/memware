@@ -215,6 +215,9 @@ NOT_TYPED = [
     # a subagent's report, and a message from another session on the machine
     (f'Another Claude session sent a message:\n<agent-message from="a-1">\n{PROMPT}', {}),
     (f'Another Claude session sent a message:\n<cross-session-message from="x">\n{PROMPT}', {}),
+    # the same two arriving while the agent is working: the hook gets the bare tag
+    (f'<agent-message from="a-1">\n{PROMPT}', {}),
+    (f'<cross-session-message id="1" from="x">\n{PROMPT}', {}),
 ]
 # How Hermes's notices begin (hermes-agent tools/process_registry*.py, gateway/run_notifications.py
 # and gateway/run_startup.py), each carrying the prompt's words so a keyword search would hit.
@@ -265,6 +268,8 @@ def test_default_injects_nothing_on_a_turn_nobody_typed(
         f"\ufeff{PROMPT}",
         f"Another Claude session sent a message: {PROMPT}",
         f"Another Claude session sent a message about this. {PROMPT}",
+        f"<agent-message> is the tag I mean. {PROMPT}",
+        f"<agent-message-list from=here> {PROMPT}",
         f'Why this? Another Claude session sent a message:\n<agent-message from="a">{PROMPT}',
     ],
 )

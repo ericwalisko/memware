@@ -209,7 +209,7 @@ across 3 such turns, none relevant. The prompt hook injects nothing on:
   `<task-notification>`;
 - **a message from another session**, such as a subagent's report, which Claude Code submits as a
   prompt starting `Another Claude session sent a message:` and an `<agent-message>` or
-  `<cross-session-message>` tag;
+  `<cross-session-message>` tag, or, when it arrives mid-turn, with the tag itself and its `from=`;
 - **a hook fired inside a subagent**, whose payload carries `agent_id`.
 
 This holds whatever `relevance.mode` says, and no request is made for any of them. A prompt a person

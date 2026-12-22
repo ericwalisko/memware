@@ -91,6 +91,7 @@ NOT_TYPED = re.compile(
     r"[\s﻿​-‍⁠]*"
     r"(?:<task-notification>"
     r"|Another Claude session sent a message:\s*<(?:agent|cross-session)-message\b"
+    r"|<(?:agent|cross-session)-message\s[^>]*\bfrom="  # the same, delivered mid-turn: no sentence
     r"|\[IMPORTANT: (?:Background process "
     r"|\d+ background (?:processes|subagent delegations) completed"
     r"|Watch patterns disabled for process "
