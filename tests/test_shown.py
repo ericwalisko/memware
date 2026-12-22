@@ -37,7 +37,8 @@ def block(*lines: str, **over: object) -> dict[str, object]:
 
 
 def write(path: Path, *records: object) -> str:
-    path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    # Claude Code ends lines with \n on every platform; text mode would write \r\n on Windows.
+    path.write_bytes("".join(json.dumps(r) + "\n" for r in records).encode())
     return str(path)
 
 

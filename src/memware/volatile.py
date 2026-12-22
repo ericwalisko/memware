@@ -417,7 +417,7 @@ def measurement_test(subject: str, relation: str, value: str) -> Test:
         return Test(MEASUREMENT, True, f"'{counted_by[0]}' over '{sorted(items)[0]}'")
     queued = set(_tokens(subject)) & WORK_ITEM_PLURAL
     if counted_by and queued and set(rel) <= COUNT_WORDS | STATUS_VALUE_WORDS:
-        # "decision cards in queue | blocked count": a count of the subject's cards by status,
+        # "review tickets in backlog | blocked count": a count of the subject's cards by status,
         # not of something they hold ("support tickets | priority level count")
         return Test(MEASUREMENT, True, f"'{joined}' of '{sorted(queued)[0]}' in the subject")
     if rel and rel[-1] in WORK_ITEM_PLURAL and re.fullmatch(r"\d+", value.strip()):

@@ -232,7 +232,7 @@
 {"subject": "classifier", "relation": "dropout rate", "value": "10%", "expect": "durable", "from": "ledger-2026-10", "why": "guard: a hyperparameter, not a reading"}
 {"subject": "payments team", "relation": "conversion rate", "value": "measured weekly in the growth dashboard", "expect": "durable", "from": "ledger-2026-10", "why": "guard: not a percentage"}
 {"subject": "release board", "relation": "blocked cards", "value": "Six", "expect": "measurement", "from": "ledger-2026-10", "why": "a count written as a word under a plural work item"}
-{"subject": "decision cards in queue", "relation": "blocked count", "value": "Six", "expect": "measurement", "from": "ledger-2026-10", "why": "a count of the subject's cards by status"}
+{"subject": "review tickets in backlog", "relation": "blocked count", "value": "Three", "expect": "measurement", "from": "ledger-2026-10", "why": "a count of the subject's cards by status"}
 {"subject": "open tickets", "relation": "count", "value": "12", "expect": "measurement", "from": "ledger-2026-10", "why": "a count of the subject's tickets"}
 {"subject": "support tickets by team", "relation": "priority level count", "value": "4", "expect": "durable", "from": "ledger-2026-10", "why": "guard: a count of what the tickets hold, not of tickets"}
 {"subject": "card template", "relation": "field count", "value": "12", "expect": "durable", "from": "ledger-2026-10", "why": "guard: a singular card names a thing, not a queue"}
