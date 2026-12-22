@@ -22,7 +22,7 @@ def cmd_injections(a: argparse.Namespace) -> int:
         found, counts = scan(s.conn, src, since=since)
     if a.jsonl:
         for i in found:
-            print(json.dumps(i.row(), ensure_ascii=False))
+            print(json.dumps(i.row()))  # ASCII: a reader may split lines on a raw U+2028
         return 0
     summary = counts.summary() | {
         "prompts": len({i.prompt_id for i in found}),

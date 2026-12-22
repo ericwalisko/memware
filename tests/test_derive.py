@@ -130,10 +130,13 @@ def test_open_readonly_refuses_a_missing_database(tmp_path):
 # ── only sessions with new turns ────────────────────────────────────────
 def test_sessions_with_new_turns_respects_the_watermark(db):
     conn = md.open_readonly(db)
-    assert md.sessions_with_new_turns(conn, 0) == ["s-old", "s-new"]
-    assert md.sessions_with_new_turns(conn, 2) == ["s-new"]
-    assert md.sessions_with_new_turns(conn, 5) == []
-    assert "s-tool" not in md.sessions_with_new_turns(conn, 0)
+    assert md.sessions_with_new_turns(conn, 0) == (["s-old", "s-new"], None)
+    assert md.sessions_with_new_turns(conn, 2) == (["s-new"], None)
+    assert md.sessions_with_new_turns(conn, 5) == ([], None)
+    assert "s-tool" not in md.sessions_with_new_turns(conn, 0)[0]
+    # Past the cap the run ends just before the first session it leaves out.
+    assert md.sessions_with_new_turns(conn, 0, max_sessions=1) == (["s-old"], 2)
+    assert md.sessions_with_new_turns(conn, 0, max_sessions=2) == (["s-old", "s-new"], None)
     assert md.max_turn_id(conn) == 4  # the tool turn is not evidence
     assert [r["id"] for r in md.new_turns(conn, "s-new", 3)] == [4]
     conn.close()
@@ -503,11 +506,18 @@ def test_a_successful_reply_that_mentions_a_limit_is_not_a_usage_limit(
 ):
     """The model's own words about rate or usage limits are data, not a limit notice. Matching
     them aborted every run before the watermark moved (derive stalled from 2026-10-28)."""
+    with Store(db) as s:
+        s.conn.execute(
+            "UPDATE turn SET text = 'The api rate limit is pinned at 40 requests per minute.' WHERE id = 1"
+        )
+        s.conn.commit()
     about_limits = {
-        **KEEP_ENGINE,
+        "n": 1,
+        "anchor": "The api rate limit is pinned",
+        "keep": True,
         "subject": "the api",
-        "relation": "rate limit and usage limit policy",
-        "value": "too many requests returns 429",
+        "relation": "rate limit",
+        "value": "40 requests per minute",
     }
     envelope = json.dumps(
         {"type": "result", "is_error": False, "result": json.dumps([about_limits])}
@@ -517,6 +527,47 @@ def test_a_successful_reply_that_mentions_a_limit_is_not_a_usage_limit(
     assert derive_once(db, tmp_path) == 0
     assert "claude reported a usage limit" not in capsys.readouterr().err
     assert state.exists(), "the watermark is saved"
+    with Store(db) as s:
+        assert [r["value"] for r in s.conn.execute("SELECT value FROM belief")] == [
+            "40 requests per minute"
+        ]
+
+
+def test_a_backlog_past_the_session_cap_is_read_over_several_runs(tmp_path, monkeypatch):
+    """The watermark went to the newest turn in the store even when the cap left sessions out,
+    so a backlog lost every session past the cap. Each run now stops where the next begins, and
+    a turn a session gained in between is read once, by the later run."""
+    path = str(tmp_path / "backlog.db")
+    rows = [(1, "a"), (2, "b"), (3, "c"), (4, "a"), (5, "d")]
+    with Store(path) as s:
+        s.conn.executemany(
+            "INSERT INTO turn(id,session,seq,ts,role,text,source,harness) "
+            "VALUES (?,?,?,'2026-09-01T00:00:00Z','user',?,'f.jsonl','claude-code')",
+            [(i, sess, i, f"Service {i} is pinned at version {i}.0.") for i, sess in rows],
+        )
+        s.conn.commit()
+    state = tmp_path / "s.json"
+    argv = ["--db", path, "derive", "--state", str(state), "--apply", "--max-sessions", "2"]
+    seen, marks = [], []
+    for _ in range(3):
+        prov = stub(monkeypatch, [[] for _ in range(9)], chunk=24)
+        assert main(argv) == 0
+        seen.append([i for i, _ in rows if any(f"Service {i} " in p for p in prov.prompts)])
+        marks.append(json.loads(state.read_text())["watermark"])
+    assert seen == [[1, 2], [3, 4], [5]]
+    assert marks == [2, 4, 5]
+
+
+def test_a_capped_rerun_from_the_start_never_moves_the_watermark_back(
+    db, tmp_path, monkeypatch, capsys
+):
+    stub(monkeypatch, [[]], chunk=24)
+    state = tmp_path / "s.json"
+    md.save_state(state, {"watermark": 4, "runs": 1, "last_run": "2026-09-01T00:00:00Z"})
+    assert derive_once(db, tmp_path, "--since", "0", "--max-sessions", "1") == 0
+    out = capsys.readouterr().out
+    assert json.loads(state.read_text())["watermark"] == 4
+    assert "(capped); --since 2 reads on" in out and "stays at 4" in out
 
 
 def test_missing_claude_binary_is_a_config_error(db, tmp_path, monkeypatch, capsys):
@@ -1016,6 +1067,11 @@ def test_every_hook_command_is_inert_in_a_child_memware_spawned(
     def boom(*_a, **_k):
         raise AssertionError("a hook in memware's own child got past the switch")
 
+    # Switched on and with somewhere to write, so only the switch keeps these two quiet.
+    snapshots = tmp_path / "snapshots"
+    assert main(["config", "derive.auto", "true"]) == 0
+    assert main(["config", "backup.dest", str(snapshots)]) == 0
+    capsys.readouterr()
     monkeypatch.setattr(relevance, "_judge", boom)
     monkeypatch.setattr(md, "make_provider", boom)
     monkeypatch.setenv("MEMWARE_HOOKS_OFF", "1")
@@ -1029,6 +1085,7 @@ def test_every_hook_command_is_inert_in_a_child_memware_spawned(
     assert main(["--db", db, *argv]) == 0
     assert capsys.readouterr().out == ""
     assert not (tmp_path / "memware-home" / "no-capture.txt").exists()
+    assert not snapshots.exists() or not any(snapshots.iterdir())
 
 
 def test_hooks_off_leaves_a_command_a_person_typed_alone(db, tmp_path, monkeypatch):

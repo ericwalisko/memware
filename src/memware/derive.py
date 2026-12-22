@@ -915,9 +915,10 @@ def last_failure_age_hours(state: dict[str, Any]) -> float | None:
 
 
 def _record_success(sp: Path, state: dict[str, Any], head: int) -> None:
-    """Advance the watermark to ``head``, count the run and clear any recorded failure."""
+    """Advance the watermark to ``head``, count the run and clear any recorded failure. It never
+    goes back: a capped ``--since 0`` run ends far behind what earlier runs already read."""
     state.update(
-        watermark=head,
+        watermark=max(head, int(state["watermark"])),
         runs=state["runs"] + 1,
         last_run=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     )
@@ -990,17 +991,21 @@ def sessions_with_new_turns(
     roles: tuple[str, ...] = ROLES,
     max_sessions: int = MAX_SESSIONS,
     sources: str = "interactive",
-) -> list[str]:
-    """Sessions that gained a turn since the last run, oldest new evidence first — so a
-    backlog drains in the order the work happened (``valid_from`` is event time)."""
+) -> tuple[list[str], int | None]:
+    """(sessions, last turn this run may read). The sessions gained a turn since the last run,
+    oldest new evidence first — so a backlog drains in the order the work happened
+    (``valid_from`` is event time). Past ``max_sessions`` the run stops just before the first
+    session it leaves out, for every session: that turn is where the watermark goes, so the next
+    run starts there and neither skips a session nor reads a turn twice. None when all fit."""
     clause, args = _sources_clause(sources)
     marks = ",".join("?" * len(roles))
     rows = conn.execute(
         f"SELECT session, MIN(id) AS first_new FROM turn WHERE id > ? AND role IN ({marks})"
         f"{clause} GROUP BY session ORDER BY first_new LIMIT ?",
-        (watermark, *roles, *args, max_sessions),
+        (watermark, *roles, *args, max_sessions + 1),
     ).fetchall()
-    return [str(r["session"]) for r in rows]
+    last = int(rows[max_sessions]["first_new"]) - 1 if len(rows) > max_sessions else None
+    return [str(r["session"]) for r in rows[:max_sessions]], last
 
 
 def new_turns(
@@ -1010,8 +1015,12 @@ def new_turns(
     roles: tuple[str, ...] = ROLES,
     limit: int = MAX_TURNS_PER_SESSION,
     sources: str = "interactive",
+    last: int | None = None,
 ) -> list[sqlite3.Row]:
+    """The session's turns past the watermark, up to turn ``last`` when it is given."""
     clause, args = _sources_clause(sources)
+    if last is not None:
+        clause += f" AND id <= {int(last)}"
     marks = ",".join("?" * len(roles))
     return list(
         conn.execute(
@@ -1074,7 +1083,11 @@ def valid_from_of(turn: Any) -> str | None:
 
 
 def gather_regions(
-    conn: sqlite3.Connection, sessions: list[str], watermark: int, sources: str = "interactive"
+    conn: sqlite3.Connection,
+    sessions: list[str],
+    watermark: int,
+    sources: str = "interactive",
+    last: int | None = None,
 ) -> list[tuple[str, sqlite3.Row, str]]:
     """(session, owning turn, region) for every trigger region in the new turns of these
     sessions. Regions are built per turn so each keeps the identity of the turn it came
@@ -1084,7 +1097,7 @@ def gather_regions(
     for session in sessions:
         seen: set[str] = set()
         n = 0
-        for t in new_turns(conn, session, watermark, sources=sources):
+        for t in new_turns(conn, session, watermark, sources=sources, last=last):
             for region in regions_from_texts(
                 [str(t["text"] or "")], cap=MAX_REGIONS_PER_SESSION - n
             ):
@@ -1250,10 +1263,12 @@ def plan(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any]) -> int
     try:
         head = max_turn_id(conn)
         counts = {s: turns_since(conn, watermark, s) for s in SOURCES}
-        sessions = sessions_with_new_turns(
+        sessions, last = sessions_with_new_turns(
             conn, watermark, max_sessions=a.max_sessions, sources=sources
         )
-        gathered = gather_regions(conn, sessions, watermark, sources)
+        if last is not None:
+            head = last
+        gathered = gather_regions(conn, sessions, watermark, sources, last)
     finally:
         conn.close()
 
@@ -1269,10 +1284,7 @@ def plan(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any]) -> int
         say("")
     print(f"sources     : {sources} (derive.sources)")
     print(f"turns       : {_counts_line(counts)}")
-    print(
-        f"sessions    : {len(sessions)} with new turns"
-        f"{' (capped)' if len(sessions) >= a.max_sessions else ''}"
-    )
+    print(f"sessions    : {len(sessions)} with new turns{_capped(a, last)}")
     print(f"excerpts    : {len(gathered)}  ({sum(len(g[2]) for g in gathered):,} chars)")
     print(f"model calls : {-(-len(gathered) // chunk)}  ({len(gathered)} excerpts / chunk {chunk})")
     print(f"destination : {name}: {where}")
@@ -1280,6 +1292,15 @@ def plan(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any]) -> int
         print(f"not ready   : {why} — a run would exit {EXIT_CONFIG} and send nothing")
     say("watermark   : NOT advanced (plan)")
     return EXIT_OK
+
+
+def _capped(a: argparse.Namespace, last: int | None) -> str:
+    """What a run that left sessions out says about the rest."""
+    if last is None:
+        return ""
+    return " (capped); " + (
+        "the next run reads the rest" if a.since is None else f"--since {last} reads on"
+    )
 
 
 def _counts_line(counts: dict[str, int]) -> str:
@@ -1299,18 +1320,17 @@ def _run_locked(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any],
     conn = open_readonly(db)
     try:
         head = max_turn_id(conn)
-        sessions = sessions_with_new_turns(
+        sessions, last = sessions_with_new_turns(
             conn, watermark, max_sessions=a.max_sessions, sources=sources
         )
+        if last is not None:
+            head = last
         say(f"db          : {db}")
         say(f"state       : {sp}")
         say(f"watermark   : {watermark} -> {head} ({head - watermark} new turns)")
         say(f"sources     : {sources} (derive.sources)")
         say(f"turns       : {_counts_line({s: turns_since(conn, watermark, s) for s in SOURCES})}")
-        say(
-            f"sessions    : {len(sessions)} with new turns"
-            f"{' (capped)' if len(sessions) >= a.max_sessions else ''}"
-        )
+        say(f"sessions    : {len(sessions)} with new turns{_capped(a, last)}")
         if not sessions:
             if a.apply:
                 _record_success(sp, state, head)
@@ -1320,7 +1340,7 @@ def _run_locked(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any],
             f"mode        : "
             f"{'APPLY (writes)' if a.apply else 'dry run (excerpts go to the model, no writes)'}\n"
         )
-        gathered = gather_regions(conn, sessions, watermark, sources)
+        gathered = gather_regions(conn, sessions, watermark, sources, last)
     finally:
         conn.close()
 
@@ -1345,6 +1365,7 @@ def _run_locked(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any],
             say(f"  {c['subject']} | {c['relation']} = {c['value']}")
             say(f"      valid_from {c['valid_from'] or '(now)'}  source {c['source']}")
 
+    before = int(state["watermark"])
     if a.apply:
         _record_success(sp, state, head)
 
@@ -1364,7 +1385,7 @@ def _run_locked(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any],
         f"excerpts    : {len(gathered)}  llm calls: {u.calls}  {u.prompt_tokens:,} in / {u.completion_tokens:,} out"
     )
     if a.apply:
-        say(f"watermark   : advanced to {head}")
+        say(f"watermark   : {'advanced to' if head >= before else 'stays at'} {max(head, before)}")
         say("review      : memware review list   (conflicts wait there, nothing was overwritten)")
     else:
         say("watermark   : NOT advanced (dry run)")

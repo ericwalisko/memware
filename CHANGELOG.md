@@ -9,8 +9,11 @@ All notable changes to this project are documented here. The format follows
 ## [0.12.0] - 2026-12-22
 
 ### Upgrade notes
-- **If `derive` had stalled, it catches up.** Run `memware stats` after upgrading: "turns not yet
-  derived" should fall after the next run. The first run may be a large one.
+- **If `derive` had stalled, it catches up over several runs,** 60 sessions at a time. `memware
+  stats` shows "turns not yet derived" falling after each. `memware derive --apply` runs the next
+  one now.
+- **Upgrade every `memware` on your PATH together.** The restart-loop fix below works through the
+  `memware` that derive's child session finds, and an older one ignores it.
 - **The Claude Code plugin's `garden` skill needs this release's `memware`.** Update both the CLI
   and the plugin; RELEASING.md has the deploy steps.
 
@@ -53,20 +56,19 @@ All notable changes to this project are documented here. The format follows
   is spawned without it. `MAX_THINKING_TOKENS=0` stays for older models.
 - **The prompt hook and the digest leave out more stale beliefs.** Each class reads a few more
   shapes that only ever describe a snapshot:
-  - **Status:** a tracker key written in capitals names one ticket (`ABC-12 | status | …`),
-    except standards such as `UTF-8`, `SHA-256` and `PEP-8`. Paused, on hold, to do and code
-    review count as status words.
-  - **Measurement:** a percentage under a rate that observes (`fill rate | 99.8%`, error, hit,
-    failure rate…) counts, and a rate someone sets (`tax rate`, `dropout rate`) does not. A
+  - **Status:** paused, on hold, to do and code review count as status words.
+  - **Measurement:** a percentage under a rate that observes (`fill rate | 99.8%`, an error or
+    failure rate, a cache's hit rate…) counts, and a rate someone sets (`tax rate`, `dropout rate`) does not. A
     count written as a word counts too (`blocked cards | six`).
   - **Contradicted:** inside a project, a belief about the package's own version counts with a
     note in parentheses after the version, with an install location before the version noun
-    (`uv tool version`), or with a place or a time after it (`version in hermes pypi`,
-    `version before update`). Another tool's version (`uv version`, `ruff version`) is never
-    compared.
+    (`uv tool version`), or with a place after it (`version in hermes pypi`). Another tool's
+    version (`uv version`, `ruff in memware`, `version for python`), a dated one (`version at
+    launch`) and a requirement (`0.5.0 (minimum …)`) are never compared.
 
-  Nothing is retracted: a left-out belief stays in `memware beliefs`, recall and the MCP tools,
-  marked. `memware beliefs --stale` lists what your store now leaves out.
+  Nothing already stored is retracted: a left-out belief stays in `memware beliefs`, recall and
+  the MCP tools, marked. `memware beliefs --stale` lists what your store now leaves out. `derive`
+  uses the same status and measurement rules, so it no longer files new facts of those shapes.
 
 ### Fixed
 - **`memware derive` no longer restarts itself through its own `claude -p`.** The child
@@ -108,6 +110,9 @@ All notable changes to this project are documented here. The format follows
   untraceable sources and projects with fewer than 300 indexed passages keep today's behaviour.
   Hermes `prefetch`, the digest, recall and the MCP tools are unchanged. See
   [docs/relevance-calibration.md](docs/relevance-calibration.md#beliefs-from-another-project).
+- **A `derive` backlog no longer loses sessions.** A run reads at most 60 sessions
+  (`--max-sessions`), but it moved the watermark to the newest turn in the store, so the sessions
+  past the cap were never read. A capped run now stops where the next one starts.
 - **A model reply that mentions a usage or rate limit no longer aborts `memware derive`.** The
   check for a usage-limit notice also read a successful reply, so one fact about rate limits in
   the batch stopped the run, saved nothing, and stopped the next run at the same place. Only

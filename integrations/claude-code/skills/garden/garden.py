@@ -209,7 +209,7 @@ def injected(days: float | None) -> tuple[list[dict], dict]:
             res = ([], {"read": False, "why": type(e).__name__})
         else:
             if p.returncode == 0:
-                rows = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
+                rows = [json.loads(line) for line in p.stdout.split("\n") if line.strip()]
                 res = (rows, {"read": True})
             else:
                 why = "memware has no `injections` command; upgrade it" if p.returncode == 2 else ""
@@ -785,13 +785,15 @@ def report(days: float | None) -> dict:
     by = collections.defaultdict(collections.Counter)
     for k, r in (Pa | Ta).items():
         by[group(r)][V[k]] += 1
-    alone = by["kept"] + by["dropped"] + by["injected"]
+    scored = by["kept"] + by["dropped"]  # memware's own picks on the prompts the filter scored
+    alone = scored + by["injected"]
     filt = by["kept"] + by["added"]
     out: dict = {
         "labeled_pairs_in_window": len(Pa) + len(Ta),
         "sources": {"log": len(Pa), "transcripts": len(Ta)},
         "groups": {g: dict(c) | {"precision": _prec(c)} for g, c in by.items()},
         "memware_alone": dict(alone) | {"precision": _prec(alone)},
+        "memware_alone_same_prompts": dict(scored) | {"precision": _prec(scored)},
         "with_filter": dict(filt) | {"precision": _prec(filt)},
         "misses": dict(by["passed"]),
     }
@@ -909,7 +911,8 @@ def propose(rep: dict, rel: dict, h: dict) -> list[dict]:
             }
         )
 
-    a, f = rep["memware_alone"], rep["with_filter"]
+    # On the same prompts only: a transcript pair is one the filter never saw.
+    a, f = rep["memware_alone_same_prompts"], rep["with_filter"]
     if (
         rel["mode"] == "filter"
         and a.get("precision") is not None
