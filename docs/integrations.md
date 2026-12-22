@@ -26,7 +26,7 @@ Hooks (`hooks/hooks.json`):
 | `SessionStart` | `memware notice --from-hook`, in the foreground | until `memware setup` has asked about `derive` (setup last ran before 0.4.0 or never, and `derive.auto` is unset), shows one line under the session header saying so; reads only the config, and prints nothing once either is true, after a compaction, or when the config will not parse |
 | `SessionStart` | `memware digest --from-hook`, in the foreground (5 s timeout) | injects a block of at most 1,200 characters: a line pointing at `recall`, this project's 5 most recent sessions (date and first prompt), and the beliefs whose subject names the project, each with the date it was recorded, less the stale ones ([below](#what-injection-leaves-out)); nothing for a project memware has no session for — see [the digest](#the-session-start-digest) |
 | `SessionEnd`, `PreCompact` | `memware sync --harness claude-code --from-hook` | indexes the session's new turns from `transcript_path` |
-| `UserPromptSubmit` (optional) | `memware context --from-hook` | injects the few beliefs whose subject the prompt names ([how](#which-beliefs-a-prompt-names)), each with the date it was recorded, less the stale ones ([below](#what-injection-leaves-out)), as `additionalContext`; with the [optional relevance filter](../README.md#optional-a-relevance-filter-for-prompt-time-injection) switched on, less what it judges irrelevant too; nothing on [a turn nobody typed](#turns-nobody-typed) |
+| `UserPromptSubmit` (optional) | `memware context --from-hook` | injects the few beliefs whose subject the prompt names ([how](#which-beliefs-a-prompt-names)), each with the date it was recorded, less the stale ones ([below](#what-injection-leaves-out)) and those [already in context](#once-per-context), as `additionalContext`; with the [optional relevance filter](../README.md#optional-a-relevance-filter-for-prompt-time-injection) switched on, less what it judges irrelevant too; nothing on [a turn nobody typed](#turns-nobody-typed) |
 
 `SessionEnd` runs when Claude Code exits cleanly, but some environments **force-kill** it (a worktree/pane manager may `SIGKILL` the process group on close), and a `SIGKILL` cannot run any hook. The `SessionStart` hook covers that: it runs a bare `memware sync` — which catches up the configured `backup.transcript_src` (default `~/.claude/projects`) — plus a throttled backup, **backgrounded** so it never delays startup. So the previous session is indexed at the next start even if its `SessionEnd` was skipped; the raw transcript is durable on disk regardless.
 
@@ -101,6 +101,20 @@ The prompt hook injects at most `inject.k` beliefs per prompt: 6 unless you set 
 config inject.k N`, from 1 to 20). `memware context -k N` overrides it for one call. The Hermes
 provider keeps its own `prefetch_k` in `~/.hermes/memware.json`. The Claude Code plugin's `garden`
 skill can tune `inject.k` together with the relevance filter's threshold and pool.
+
+### Once per context
+
+Claude Code keeps what the prompt hook prints in the conversation, so the hook prints each line
+once. It reads the session's transcript (`transcript_path` in the hook's payload) for the blocks it
+has printed since the last compaction and leaves those lines out. If nothing is new, it prints
+nothing. After a compaction a line may be printed again, because the summary may have dropped it. A
+belief with a new value or date is a new line.
+
+A repeat is dropped after the cut to `inject.k`, so it leaves a shorter block and never makes room
+for a lower-ranked belief. memware stores nothing for this. If the transcript cannot be read,
+the line is printed. Only the last 32 MB are read, so a very long session can see a repeat. If you
+rewind a conversation to before a line was printed, the line stays out until the next compaction;
+`recall` still finds it. `memware context "<prompt>"` and Hermes `prefetch` do not apply this.
 
 ### What injection leaves out
 
@@ -193,9 +207,12 @@ across 3 such turns, none relevant. The prompt hook injects nothing on:
 
 - **a background task's notification**, which Claude Code submits as a prompt starting
   `<task-notification>`;
+- **a message from another session**, such as a subagent's report, which Claude Code submits as a
+  prompt starting `Another Claude session sent a message:` and an `<agent-message>` or
+  `<cross-session-message>` tag;
 - **a hook fired inside a subagent**, whose payload carries `agent_id`.
 
-This holds whatever `relevance.mode` says, and no request is made for either. A prompt a person
+This holds whatever `relevance.mode` says, and no request is made for any of them. A prompt a person
 typed gets exactly the bytes it got before; `tests/test_relevance.py` pins them against output
 captured from origin/main. Only the exact start of a notification counts: a typed prompt that
 quotes one later in its text, or starts `[IMPORTANT: Watch out…`, is still typed. Whitespace, a

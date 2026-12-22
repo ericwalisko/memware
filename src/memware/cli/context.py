@@ -13,14 +13,16 @@ from memware.config import inject_k
 from memware.digest import CONTEXT_TITLE, belief_line, injection_gate, resolve_project
 from memware.index import search_beliefs
 from memware.ledger import confirmed_sql
+from memware.shown import shown_lines
 from memware.store import Store
 
 
 def cmd_context(a: argparse.Namespace) -> int:
     """Prompt-time helper: print the beliefs whose subject the prompt names, less what the
     injection gate leaves out (memware.volatile) and, when switched on, what the relevance filter
-    judges irrelevant (memware.relevance; off by default). A turn nobody typed, a background
-    task's notification or a hook fired inside a subagent, gets nothing."""
+    judges irrelevant (memware.relevance; off by default). From the hook, a line this session's
+    context already holds is not printed again (memware.shown). A turn nobody typed, such as a
+    background task's notification or a hook fired inside a subagent, gets nothing."""
     payload = _hook_payload() if a.from_hook or not a.prompt else {}
     prompt = a.prompt or str(payload.get("prompt", ""))
     agent = bool(payload.get("agent_id"))
@@ -62,6 +64,9 @@ def cmd_context(a: argparse.Namespace) -> int:
     lines = [
         belief_line(r["subject"], r["relation"], r["value"], r["valid_from"]) for r in admitted
     ][:k]
+    if a.from_hook:  # after the cut to k: a repeat leaves a shorter block, not a lower-ranked fact
+        shown = shown_lines(str(payload.get("transcript_path") or "") or None)
+        lines = [line for line in lines if line not in shown]
     if not lines:
         return 0
     block = CONTEXT_TITLE + "\n" + "\n".join(lines)

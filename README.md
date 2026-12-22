@@ -253,8 +253,8 @@ TypeSafe does with the data is set by [its terms](https://docs.typesafe.ai/legal
 
 Two kinds of turn are never sent:
 
-- **A turn nobody typed:** a background task's notification, or a hook that fires inside a
-  subagent. memware injects nothing on one, with the filter on or off
+- **A turn nobody typed:** a background task's notification, another session's message, or a hook
+  that fires inside a subagent. memware injects nothing on one, with the filter on or off
   ([turns nobody typed](docs/integrations.md#turns-nobody-typed)).
 - **A session memware keeps out of its store:** `MEMWARE_NO_CAPTURE=1`, the no-capture list, a
   `capture.exclude` glob, or an ignore marker in the prompt.
