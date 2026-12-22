@@ -36,10 +36,12 @@ def test_beliefs_and_read_session_say_when_to_call_them():
 
 def _call(app, name, **args):
     """Call a tool through the server as a client would; return the decoded JSON payloads, one
-    per content block (a list result is one block per item)."""
+    per content block (a list result is one block per item). An empty list is no block at all
+    before mcp 2.4 and a single ``[]`` block from 2.4 on; both come back as []."""
     res = asyncio.run(app.call_tool(name, args))
     content = res[0] if isinstance(res, tuple) else getattr(res, "content", res)
-    return [json.loads(block.text) for block in content]
+    payloads = [json.loads(block.text) for block in content]
+    return [] if payloads == [[]] else payloads
 
 
 @pytest.fixture()
