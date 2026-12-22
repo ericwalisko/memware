@@ -255,3 +255,9 @@
 {"subject": "memware", "relation": "next version", "value": "0.7.0", "expect": "durable", "project": {"names": ["memware"], "declared": [["memware", "0.6.1", "pyproject.toml"]]}, "from": "ledger-2026-10", "why": "guard: a plan, not a reading"}
 {"subject": "memware", "relation": "release notes", "value": "0.5.0", "expect": "durable", "project": {"names": ["memware"], "declared": [["memware", "0.6.1", "pyproject.toml"]]}, "from": "ledger-2026-10", "why": "guard: what follows the version noun is not a place or a time"}
 {"subject": "memware", "relation": "tag format", "value": "v0.1.0", "expect": "durable", "project": {"names": ["memware"], "declared": [["memware", "0.6.1", "pyproject.toml"]]}, "from": "ledger-2026-10", "why": "guard: what follows the version noun is not a place or a time"}
+{"subject": "memware", "relation": "current pull request", "value": "#18", "expect": "status", "from": "t_a3142fc2", "why": "the spelled-out form of current pr: \"request\" in \"pull request\" is a noun, not the qualifier"}
+{"subject": "memware", "relation": "current merge request", "value": "!7", "expect": "status", "from": "t_a3142fc2", "why": "a GitLab merge request is named !N"}
+{"subject": "memware", "relation": "current mr", "value": "!7", "expect": "status", "from": "t_a3142fc2", "why": "the short form with a !N value"}
+{"subject": "release-schedule", "relation": "current pull request", "value": "#18", "expect": "durable", "from": "t_a3142fc2", "why": "a qualifier elsewhere in the triple still vetoes the pointer"}
+{"subject": "api gateway", "relation": "max open requests", "value": "50", "expect": "durable", "from": "t_a3142fc2", "why": "a bound: request is a real qualifier"}
+{"subject": "api gateway", "relation": "request timeout", "value": "30s", "expect": "durable", "from": "t_a3142fc2", "why": "a setting: request is a real qualifier"}
