@@ -85,6 +85,7 @@ RELIABILITY = 0.5  # a machine read a transcript: below every human-stated belie
 POLICY = Policy.GATE_CONFLICTS
 
 MAX_SESSIONS = 60  # per run; a backlog drains over several runs
+CAPPED = " (capped); the next run reads on from there"
 MAX_REGIONS_PER_SESSION = 24
 MAX_CANDIDATES_PER_SESSION = 8
 MAX_REGION_CHARS = 1200  # a runaway "sentence" is a code block, not prose
@@ -990,17 +991,21 @@ def sessions_with_new_turns(
     roles: tuple[str, ...] = ROLES,
     max_sessions: int = MAX_SESSIONS,
     sources: str = "interactive",
-) -> list[str]:
-    """Sessions that gained a turn since the last run, oldest new evidence first — so a
-    backlog drains in the order the work happened (``valid_from`` is event time)."""
+) -> tuple[list[str], int | None]:
+    """(sessions, last turn this run may read). The sessions gained a turn since the last run,
+    oldest new evidence first — so a backlog drains in the order the work happened
+    (``valid_from`` is event time). Past ``max_sessions`` the run stops just before the first
+    session it leaves out, for every session: that turn is where the watermark goes, so the next
+    run starts there and neither skips a session nor reads a turn twice. None when all fit."""
     clause, args = _sources_clause(sources)
     marks = ",".join("?" * len(roles))
     rows = conn.execute(
         f"SELECT session, MIN(id) AS first_new FROM turn WHERE id > ? AND role IN ({marks})"
         f"{clause} GROUP BY session ORDER BY first_new LIMIT ?",
-        (watermark, *roles, *args, max_sessions),
+        (watermark, *roles, *args, max_sessions + 1),
     ).fetchall()
-    return [str(r["session"]) for r in rows]
+    last = int(rows[max_sessions]["first_new"]) - 1 if len(rows) > max_sessions else None
+    return [str(r["session"]) for r in rows[:max_sessions]], last
 
 
 def new_turns(
@@ -1010,8 +1015,12 @@ def new_turns(
     roles: tuple[str, ...] = ROLES,
     limit: int = MAX_TURNS_PER_SESSION,
     sources: str = "interactive",
+    last: int | None = None,
 ) -> list[sqlite3.Row]:
+    """The session's turns past the watermark, up to turn ``last`` when it is given."""
     clause, args = _sources_clause(sources)
+    if last is not None:
+        clause += f" AND id <= {int(last)}"
     marks = ",".join("?" * len(roles))
     return list(
         conn.execute(
@@ -1074,7 +1083,11 @@ def valid_from_of(turn: Any) -> str | None:
 
 
 def gather_regions(
-    conn: sqlite3.Connection, sessions: list[str], watermark: int, sources: str = "interactive"
+    conn: sqlite3.Connection,
+    sessions: list[str],
+    watermark: int,
+    sources: str = "interactive",
+    last: int | None = None,
 ) -> list[tuple[str, sqlite3.Row, str]]:
     """(session, owning turn, region) for every trigger region in the new turns of these
     sessions. Regions are built per turn so each keeps the identity of the turn it came
@@ -1084,7 +1097,7 @@ def gather_regions(
     for session in sessions:
         seen: set[str] = set()
         n = 0
-        for t in new_turns(conn, session, watermark, sources=sources):
+        for t in new_turns(conn, session, watermark, sources=sources, last=last):
             for region in regions_from_texts(
                 [str(t["text"] or "")], cap=MAX_REGIONS_PER_SESSION - n
             ):
@@ -1250,10 +1263,12 @@ def plan(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any]) -> int
     try:
         head = max_turn_id(conn)
         counts = {s: turns_since(conn, watermark, s) for s in SOURCES}
-        sessions = sessions_with_new_turns(
+        sessions, last = sessions_with_new_turns(
             conn, watermark, max_sessions=a.max_sessions, sources=sources
         )
-        gathered = gather_regions(conn, sessions, watermark, sources)
+        if last is not None:
+            head = last
+        gathered = gather_regions(conn, sessions, watermark, sources, last)
     finally:
         conn.close()
 
@@ -1269,10 +1284,7 @@ def plan(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any]) -> int
         say("")
     print(f"sources     : {sources} (derive.sources)")
     print(f"turns       : {_counts_line(counts)}")
-    print(
-        f"sessions    : {len(sessions)} with new turns"
-        f"{' (capped)' if len(sessions) >= a.max_sessions else ''}"
-    )
+    print(f"sessions    : {len(sessions)} with new turns{CAPPED if last is not None else ''}")
     print(f"excerpts    : {len(gathered)}  ({sum(len(g[2]) for g in gathered):,} chars)")
     print(f"model calls : {-(-len(gathered) // chunk)}  ({len(gathered)} excerpts / chunk {chunk})")
     print(f"destination : {name}: {where}")
@@ -1299,18 +1311,17 @@ def _run_locked(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any],
     conn = open_readonly(db)
     try:
         head = max_turn_id(conn)
-        sessions = sessions_with_new_turns(
+        sessions, last = sessions_with_new_turns(
             conn, watermark, max_sessions=a.max_sessions, sources=sources
         )
+        if last is not None:
+            head = last
         say(f"db          : {db}")
         say(f"state       : {sp}")
         say(f"watermark   : {watermark} -> {head} ({head - watermark} new turns)")
         say(f"sources     : {sources} (derive.sources)")
         say(f"turns       : {_counts_line({s: turns_since(conn, watermark, s) for s in SOURCES})}")
-        say(
-            f"sessions    : {len(sessions)} with new turns"
-            f"{' (capped)' if len(sessions) >= a.max_sessions else ''}"
-        )
+        say(f"sessions    : {len(sessions)} with new turns{CAPPED if last is not None else ''}")
         if not sessions:
             if a.apply:
                 _record_success(sp, state, head)
@@ -1320,7 +1331,7 @@ def _run_locked(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any],
             f"mode        : "
             f"{'APPLY (writes)' if a.apply else 'dry run (excerpts go to the model, no writes)'}\n"
         )
-        gathered = gather_regions(conn, sessions, watermark, sources)
+        gathered = gather_regions(conn, sessions, watermark, sources, last)
     finally:
         conn.close()
 

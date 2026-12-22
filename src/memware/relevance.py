@@ -307,8 +307,9 @@ class Unavailable(Exception):
 
 
 def sent_prompt(prompt: str) -> str:
-    """The prompt as the filter sends and logs it: cut to :data:`MAX_PROMPT_CHARS`."""
-    return _clip(prompt, MAX_PROMPT_CHARS)
+    """The prompt as the filter sends and logs it: cut to :data:`MAX_PROMPT_CHARS`, with half of
+    a surrogate pair, which no file or request can hold, as "?"."""
+    return _clip(prompt.encode("utf-8", "replace").decode(), MAX_PROMPT_CHARS)
 
 
 def prompt_id(sent: str) -> str:

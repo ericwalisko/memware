@@ -227,9 +227,9 @@ def test_only_the_non_interactive_entrypoints_are_skipped(store):
         "VALUES (?,1,'user','a fact that is now true',?,'claude-code',?)",
         [(session, f"{session}.jsonl", ep) for session, ep in rows],
     )
-    read = md.sessions_with_new_turns(store.conn, 0)
+    read, _ = md.sessions_with_new_turns(store.conn, 0)
     assert sorted(read) == ["desktop", "none", "vscode"]
-    assert len(md.sessions_with_new_turns(store.conn, 0, sources="all")) == len(rows)
+    assert len(md.sessions_with_new_turns(store.conn, 0, sources="all")[0]) == len(rows)
     assert md.turns_since(store.conn, 0, "interactive") == 3
 
 

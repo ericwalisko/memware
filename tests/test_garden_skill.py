@@ -403,6 +403,56 @@ def test_a_prompt_the_filter_scored_is_read_from_the_log_not_the_transcripts(gar
     assert len(garden.unfiltered(None, scored)) == 4
 
 
+def test_only_a_prompt_the_filter_answered_is_read_from_the_log(garden):
+    write_log(n_prompts=5, errors=2)
+    assert len(garden.answered_ids(None)) == 3
+
+
+def test_the_k_replay_reads_complete_prompts_and_needs_the_held_out_ones(garden, capsys):
+    def prompt(pid, complete):
+        row = {"prompt_id": pid, "block": 1, "rank": 0, "complete": complete}
+        return [row | {"pair_id": f"{pid}:1"}]
+
+    T = {p: prompt(p, p != "0000000b") for p in ("0000000a", "0000000b")}
+    V = {"0000000a:1": "noise", "0000000b:1": "noise"}
+    assert garden.replay_k(T, V, 6)["complete_prompts"] == 1
+
+    rank_of = write_injections()
+    work = home() / "labels" / "work-1"
+    run(garden, capsys, "sample", "--work", str(work), "--max-pairs", "100000")
+    held_out = lambda pair_id: int(pair_id[:8], 16) % 3 == 0  # noqa: E731
+    label(work, lambda pair_id: rank_of[pair_id] < 4 or held_out(pair_id))
+    r = run(garden, capsys, "score", "--work", str(work))
+    assert r["replay"]["optimum"]["k"] == 4 and "move" not in r["replay"]
+    assert settings(r) == {}
+
+
+def test_transcript_pairs_do_not_argue_against_the_filter(garden, capsys):
+    """The filter is compared with memware's own picks on the prompts it scored. Facts from
+    prompts it never saw must not outnumber it."""
+    rows = write_log(n_prompts=120)
+    write_injections(n_prompts=240)
+    write_config()
+    good = {pair_id for pair_id, r in rows.items() if r["p"] >= 0.75}
+    r = cycle(garden, capsys, lambda pair_id: pair_id in good or pair_id not in rows)
+    assert r["memware_alone"]["relevant"] > r["with_filter"]["relevant"]
+    assert r["memware_alone_same_prompts"]["relevant"] < r["with_filter"]["relevant"]
+    assert "relevance.mode" not in settings(r)
+
+
+@pytest.mark.parametrize("odd", ["\u2028", "\u2029", "\u0085", "\ud83d"])
+def test_an_odd_character_in_a_prompt_does_not_break_a_cycle(garden, capsys, odd):
+    """Line separators JSON leaves alone, and half of a surrogate pair."""
+    write_injections(n_prompts=3)
+    t = transcripts() / "proj" / "s1.jsonl"
+    text = t.read_text(encoding="utf-8")
+    t.write_text(text.replace("prompt 1 ", f"prompt 1{json.dumps(odd)[1:-1]}"), encoding="utf-8")
+    h = run(garden, capsys, "health")
+    assert h["transcripts"]["read"] is True and h["transcripts"]["prompts"] == 3
+    s = run(garden, capsys, "sample", "--work", str(home() / "labels" / "work-1"))
+    assert s["prompts_from_transcripts"] == 3
+
+
 def test_missing_memware_cli_is_reported_not_fatal(garden, capsys, monkeypatch):
     monkeypatch.setenv("MEMWARE_CLI", str(home() / "no-such-memware"))
     write_injections(n_prompts=3)
