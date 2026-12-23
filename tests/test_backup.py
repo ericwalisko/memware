@@ -1,5 +1,8 @@
 import json
 import os
+import sqlite3
+
+import pytest
 
 from memware import backup as bk
 from memware.cli import main
@@ -251,3 +254,82 @@ def test_backup_cli_reports_skipped_transcripts_and_still_exits_zero(tmp_path, c
     assert out["snapshot"].endswith(".db")
     assert (out["transcripts_mirrored"], out["transcripts_skipped"]) == (0, 1)
     assert "transcript not mirrored" in cap.err and f"errno {errno.EDEADLK}" in cap.err
+
+
+# ---- a failed snapshot is never published ----------------------------------------------------
+
+
+def _assert_nothing_published(dest):
+    assert bk.list_snapshots(dest) == []
+    assert bk.newest_age_hours(dest) is None
+    assert list(dest.iterdir()) == []  # no temp file left either
+
+
+def test_snapshot_whose_vacuum_fails_publishes_nothing(tmp_path):
+    db = tmp_path / "m.db"
+    db.write_bytes(b"this is not a sqlite database " * 100)  # VACUUM INTO fails for real
+    dest = tmp_path / "backups"
+    with pytest.raises(sqlite3.DatabaseError):
+        bk.snapshot(db, dest)
+    _assert_nothing_published(dest)
+
+
+def test_snapshot_whose_connect_fails_publishes_nothing(tmp_path, monkeypatch):
+    db = _seed(tmp_path / "m.db")
+    dest = tmp_path / "backups"
+
+    def refuse(*a, **k):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(sqlite3, "connect", refuse)
+    with pytest.raises(sqlite3.OperationalError):
+        bk.snapshot(db, dest)
+    _assert_nothing_published(dest)
+
+
+def test_snapshot_that_holds_no_tables_is_not_published(tmp_path):
+    db = tmp_path / "m.db"
+    db.touch()  # a store that was created and never written
+    dest = tmp_path / "backups"
+    with pytest.raises(ValueError):
+        bk.snapshot(db, dest)
+    _assert_nothing_published(dest)
+
+
+@pytest.mark.parametrize("content", [b"", b"half a snapshot " * 100])
+def test_restore_refuses_a_broken_snapshot_and_leaves_the_store_alone(tmp_path, capsys, content):
+    """Older versions could leave these under a valid name in a real destination."""
+    db = _seed(tmp_path / "m.db", 4)
+    dest = tmp_path / "bk"
+    dest.mkdir()
+    bad = dest / "memware-20260101-000000.db"
+    bad.write_bytes(content)
+
+    assert main(["--db", str(db), "restore", "--dest", str(dest)]) == 2
+    assert "not a usable snapshot" in capsys.readouterr().err
+    with Store(db) as s:
+        assert s.stats()["turns"] == 4
+    assert not list(tmp_path.glob("*.pre-restore-*"))  # refused before anything was touched
+
+
+def test_an_empty_leftover_snapshot_does_not_count_as_fresh(tmp_path):
+    dest = tmp_path / "bk"
+    dest.mkdir()
+    stamp = bk._now().strftime("%Y%m%d-%H%M%S")
+    (dest / f"memware-{stamp}.db").touch()
+    assert bk.newest_age_hours(dest) is None
+
+
+def test_nuke_removes_what_a_killed_snapshot_left(tmp_path, capsys, monkeypatch):
+    """A process killed mid-snapshot runs no cleanup, and its temp file holds transcript text."""
+    monkeypatch.setenv("MEMWARE_HOME", str(tmp_path / "home"))
+    db = _seed(tmp_path / "m.db", 1)
+    dest = tmp_path / "bk"
+    main(["--db", str(db), "config", "backup.dest", str(dest)])
+    dest.mkdir()
+    left = [dest / ".memware-20260101-000000.db.ab12.mw-tmp"]
+    left.append(dest / f"{left[0].name}-journal")
+    for f in left:
+        f.write_bytes(b"transcript text")
+    assert main(["--db", str(db), "nuke", "--confirm", "DELETE ALL MEMWARE DATA"]) == 0
+    assert not [f for f in left if f.exists()]

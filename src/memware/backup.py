@@ -15,6 +15,7 @@ import sqlite3
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
+from uuid import uuid4
 
 from memware.fsperm import create_private, private_dir, tighten, tighten_store
 from memware.ingest import (
@@ -34,6 +35,26 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+class InvalidSnapshot(ValueError):
+    """A file that is not a complete snapshot: empty, truncated, or not a database."""
+
+
+def _unusable(path: Path) -> str | None:
+    """Why ``path`` cannot serve as a snapshot, or None if it can."""
+    try:
+        con = sqlite3.connect(str(path))
+        try:
+            # SQLite reads an empty file as an empty database, which passes quick_check.
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+                return "it holds no tables"
+            verdict = str(con.execute("PRAGMA quick_check(1)").fetchone()[0])
+        finally:
+            con.close()
+    except sqlite3.DatabaseError as e:
+        return str(e)
+    return None if verdict == "ok" else verdict
+
+
 def snapshot(store_path: str | os.PathLike[str], dest_dir: str | os.PathLike[str]) -> Path:
     """Write a consistent snapshot of the store into ``dest_dir``; return its path."""
     src = Path(store_path).expanduser()
@@ -41,13 +62,24 @@ def snapshot(store_path: str | os.PathLike[str], dest_dir: str | os.PathLike[str
         raise FileNotFoundError(f"no store at {src}")
     dest = private_dir(Path(dest_dir).expanduser())
     out = dest / f"memware-{_now().strftime('%Y%m%d-%H%M%S')}.db"
-    create_private(out)  # VACUUM INTO fills an empty file and keeps its 0600 (memware.fsperm)
-    con = sqlite3.connect(str(src))
+    # Built under a name list_snapshots() does not match, and renamed to ``out`` only once it is
+    # complete and checked, so a failure never leaves a file that passes for a backup.
+    tmp = dest / f".{out.name}.{uuid4().hex}.mw-tmp"
     try:
-        con.execute("VACUUM INTO ?", (str(out),))  # atomic, self-contained, WAL-safe
+        create_private(tmp)  # VACUUM INTO fills an empty file and keeps its 0600 (memware.fsperm)
+        con = sqlite3.connect(str(src))
+        try:
+            con.execute("VACUUM INTO ?", (str(tmp),))  # self-contained, WAL-safe
+        finally:
+            con.close()
+        why = _unusable(tmp)
+        if why:
+            raise InvalidSnapshot(f"snapshot of {src} is not usable: {why}")
+        tighten(tmp)
+        os.replace(tmp, out)
     finally:
-        con.close()
-    tighten(out)
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            Path(f"{tmp}{suffix}").unlink(missing_ok=True)
     return out
 
 
@@ -60,6 +92,12 @@ def list_snapshots(dest_dir: str | os.PathLike[str]) -> list[Path]:
     return sorted(snaps, key=lambda p: p.name, reverse=True)
 
 
+def list_partials(dest_dir: str | os.PathLike[str]) -> list[Path]:
+    """What is left of snapshots that never finished. A killed process runs no cleanup, and these
+    can hold transcript text, so ``nuke`` deletes them and ``scan`` reads them."""
+    return sorted(Path(dest_dir).expanduser().glob(".memware-*.mw-tmp*"))
+
+
 def _stamp(p: Path) -> datetime:
     m = _SNAPSHOT_RE.search(p.name)
     assert m
@@ -68,7 +106,8 @@ def _stamp(p: Path) -> datetime:
 
 def newest_age_hours(dest_dir: str | os.PathLike[str]) -> float | None:
     """Hours since the newest snapshot in ``dest_dir``, or None if there are none."""
-    snaps = list_snapshots(dest_dir)
+    # An older memware could leave an empty file under a snapshot's name: it is not a backup.
+    snaps = [p for p in list_snapshots(dest_dir) if p.stat().st_size]
     if not snaps:
         return None
     return (_now().timestamp() - _stamp(snaps[0]).timestamp()) / 3600.0
@@ -215,10 +254,14 @@ def mirror_transcripts(
 
 def restore(snapshot_path: str | os.PathLike[str], store_path: str | os.PathLike[str]) -> Path:
     """Replace the store with a snapshot, after safety-copying the current store aside.
-    Returns the path of the safety copy of the previous store (or a note if none existed)."""
+    Returns the path of the safety copy of the previous store (or a note if none existed).
+    Raises :class:`InvalidSnapshot`, with the store untouched, for an empty or broken file."""
     snap = Path(snapshot_path).expanduser()
     if not snap.exists():
         raise FileNotFoundError(f"no snapshot at {snap}")
+    why = _unusable(snap)
+    if why:
+        raise InvalidSnapshot(f"{snap} is not a usable snapshot: {why}")
     store = Path(store_path).expanduser()
     private_dir(store.parent)
     backup_of_current = store.with_suffix(f".pre-restore-{_now().strftime('%Y%m%d-%H%M%S')}.db")
