@@ -296,7 +296,7 @@ def test_snapshot_that_holds_no_tables_is_not_published(tmp_path):
     _assert_nothing_published(dest)
 
 
-@pytest.mark.parametrize("content", [b"", b"half a snapshot " * 100])
+@pytest.mark.parametrize("content", [b"", b"half a snapshot " * 100], ids=["empty", "garbage"])
 def test_restore_refuses_a_broken_snapshot_and_leaves_the_store_alone(tmp_path, capsys, content):
     """Older versions could leave these under a valid name in a real destination."""
     db = _seed(tmp_path / "m.db", 4)
