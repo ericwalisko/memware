@@ -38,10 +38,12 @@ The watermark (the highest turn id considered) lives beside the database in
 ``<db>.derive.json``, so a scratch database keeps its own state and can never advance the
 live one. Runs are incremental and idempotent, which is what makes ``--if-stale`` safe to call
 from a session hook: run it whenever the machine is on, it does the right amount of work. A
-failed ``--apply`` run leaves the watermark and ``last_run`` alone but records
+failed ``--apply`` run leaves ``last_run`` and the run count alone but records
 ``last_failure``, and a throttled run (``--if-stale``) waits :data:`FAILED_RUN_BACKOFF_HOURS`
-after one rather than retrying at every session start. The ``claude -p`` the default provider
-spawns runs with ``MEMWARE_HOOKS_OFF`` and ``MEMWARE_NO_CAPTURE``, so memware's own hooks in
+after one rather than retrying at every session start. It leaves the watermark alone too,
+except when a model call fails twice part way through: the excerpts answered before it are
+written and the watermark stops before the first turn left unread. The ``claude -p`` the default
+provider spawns runs with ``MEMWARE_HOOKS_OFF`` and ``MEMWARE_NO_CAPTURE``, so memware's own hooks in
 that child start nothing (:data:`memware.ingest.HOOKS_OFF_ENV`).
 
 Without ``--apply`` a run is a dry run, and a dry run is not offline: it sends every excerpt to
@@ -50,9 +52,10 @@ sends nothing — the same excerpts, each with its source pointer, the number of
 the destination, printed before any provider exists. It is what to read before switching
 ``derive`` on for transcripts that must not leave the machine.
 
-Exit codes: 0 done (or nothing to do); 1 unexpected failure; 2 not configured (no provider
-credential, no ``claude`` on PATH); 4 provider unavailable right now (rejected credential,
-usage limit) — nothing written, watermark untouched, try again later.
+Exit codes: 0 done (or nothing to do); 1 a model call failed twice (:class:`ExtractionIncomplete`)
+or an unexpected failure; 2 not configured (no provider credential, no ``claude`` on PATH);
+4 provider unavailable right now (rejected credential, usage limit) — nothing written,
+watermark untouched, try again later.
 """
 
 from __future__ import annotations
@@ -106,6 +109,14 @@ class ProviderUnavailable(RuntimeError):
     """The provider refused (rejected credential, usage limit). Fatal for this run: every
     later chunk would fail the same way, and each failed chunk is a paid call. Exit 4, nothing
     written, watermark untouched."""
+
+
+class ExtractionIncomplete(RuntimeError):
+    """A model call failed twice (network, server error, unusable reply), so its excerpts and
+    the ones after them were never read. Exit 1. ``done`` counts the excerpts answered before
+    it: their candidates are kept, and the watermark stops before the first one that was not."""
+
+    done = 0
 
 
 # ---------------------------------------------------------------------------
@@ -747,26 +758,42 @@ def _call_chunk(provider: Any, chunk: list[str], offset: int, verbose: bool = Fa
         except Exception as e:
             if attempt == 2:
                 if verbose:
-                    print(
-                        f"    ! chunk failed after retry ({type(e).__name__}: {e}) — "
-                        f"skipping {len(chunk)} excerpts",
-                        file=sys.stderr,
-                    )
-                return []
+                    print(f"    ! chunk failed: {type(e).__name__}: {e}", file=sys.stderr)
+                # The class only: a provider's message can quote the model's output.
+                raise ExtractionIncomplete(
+                    f"a model call failed twice ({type(e).__name__}; --verbose shows it), "
+                    "so the watermark stops before the excerpts it did not read"
+                ) from e
             time.sleep(1)
-    return []
+    raise AssertionError("unreachable")
 
 
 def derive_triples(
-    provider: Any, regions: list[str], verbose: bool = False
+    provider: Any,
+    regions: list[str],
+    verbose: bool = False,
+    incomplete: list[ExtractionIncomplete] | None = None,
 ) -> list[tuple[int, dict[str, str] | None, str | None]]:
-    """[(region_index, candidate_or_None, reject_reason_or_None)] — gate-checked."""
+    """[(region_index, candidate_or_None, reject_reason_or_None)] — gate-checked.
+
+    A chunk that fails twice stops the pass and raises :class:`ExtractionIncomplete`. A caller
+    that passes ``incomplete`` gets the error appended there instead, and the results for the
+    ``done`` excerpts answered before it."""
     if not regions:
         return []
     by_n: dict[int, dict[str, Any]] = {}
     size = int(getattr(provider, "chunk", 8))
     for off in range(0, len(regions), size):
-        for it in _call_chunk(provider, regions[off : off + size], off, verbose):
+        try:
+            answers = _call_chunk(provider, regions[off : off + size], off, verbose)
+        except ExtractionIncomplete as e:
+            if incomplete is None:
+                raise
+            e.done = off
+            incomplete.append(e)
+            regions = regions[:off]
+            break
+        for it in answers:
             if isinstance(it, dict) and isinstance(it.get("n"), int):
                 by_n[it["n"]] = it
     out: list[tuple[int, dict[str, str] | None, str | None]] = []
@@ -1117,16 +1144,18 @@ def candidates_from(
     gathered: list[tuple[str, sqlite3.Row, str]],
     verbose: bool = False,
     rejects: dict[str, int] | None = None,
+    incomplete: list[ExtractionIncomplete] | None = None,
 ) -> list[dict[str, Any]]:
     """Every admissible triple with its evidence. ``rejects`` tallies reason -> count: a jump in
     "no answer" means the model started truncating; a jump in "NOT GROUNDED" means it started
-    inventing — both look like a quiet night from the outside."""
+    inventing — both look like a quiet night from the outside. ``incomplete`` is
+    :func:`derive_triples`'s."""
     if not gathered:
         return []
     regions = [g[2] for g in gathered]
     per_session: dict[str, int] = {}
     out: list[dict[str, Any]] = []
-    for idx, cand, why in derive_triples(provider, regions, verbose=verbose):
+    for idx, cand, why in derive_triples(provider, regions, verbose, incomplete):
         session, turn, region = gathered[idx]
         if cand is None:
             if rejects is not None and why:
@@ -1345,7 +1374,18 @@ def _run_locked(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any],
         conn.close()
 
     rejects: dict[str, int] = {}
-    candidates = dedupe_run(candidates_from(provider, gathered, verbose=a.verbose, rejects=rejects))
+    failed: list[ExtractionIncomplete] = []
+    candidates = candidates_from(
+        provider, gathered, verbose=a.verbose, rejects=rejects, incomplete=failed
+    )
+    before = int(state["watermark"])
+    if failed:
+        # Excerpts go up session by session, so turn ids are not in call order: stop before the
+        # lowest turn left unread. A candidate past where the watermark will sit is dropped, as
+        # the retry reads its turn again.
+        head = min(int(turn["id"]) for _, turn, _ in gathered[failed[0].done :]) - 1
+        candidates = [c for c in candidates if c["turn_id"] <= max(head, before)]
+    candidates = dedupe_run(candidates)
 
     counts: dict[str, int] = {}
     if a.apply and candidates:
@@ -1365,9 +1405,11 @@ def _run_locked(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any],
             say(f"  {c['subject']} | {c['relation']} = {c['value']}")
             say(f"      valid_from {c['valid_from'] or '(now)'}  source {c['source']}")
 
-    before = int(state["watermark"])
     if a.apply:
-        _record_success(sp, state, head)
+        if failed:  # keep the progress; run() records the failure, and this is not a run
+            save_state(sp, {**state, "watermark": max(head, before)})
+        else:
+            _record_success(sp, state, head)
 
     u = provider.usage
     say(
@@ -1385,10 +1427,15 @@ def _run_locked(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any],
         f"excerpts    : {len(gathered)}  llm calls: {u.calls}  {u.prompt_tokens:,} in / {u.completion_tokens:,} out"
     )
     if a.apply:
-        say(f"watermark   : {'advanced to' if head >= before else 'stays at'} {max(head, before)}")
+        moved = head > before if failed else head >= before
+        say(f"watermark   : {'advanced to' if moved else 'stays at'} {max(head, before)}")
+        if failed and head < before:  # a --since run: the next plain one starts past these
+            say(f"retry       : --since {head}")
         say("review      : memware review list   (conflicts wait there, nothing was overwritten)")
     else:
         say("watermark   : NOT advanced (dry run)")
+    if failed:
+        raise failed[0]
     return EXIT_OK
 
 

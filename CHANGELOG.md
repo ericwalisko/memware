@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- **A failed model call no longer counts as a successful `memware derive` run.** A network
+  error, HTTP 500 or unusable reply was retried once and then treated as an empty answer: the
+  run exited 0 and the watermark moved past excerpts that were never read. Such a run now
+  exits 1 and records `last_failure`. With `--apply` it keeps what was read before the failed
+  call and stops the watermark just before the first unread turn. Turns already skipped this
+  way are not found again on their own: `memware derive --apply --since <turn id>` re-reads them.
+
 ## [0.12.0] - 2026-12-22
 
 ### Upgrade notes
