@@ -397,7 +397,7 @@ def test_a_version_2_store_gains_the_column_keeps_every_row_and_backfills(tmp_pa
         ]
 
     with Store(path) as s:
-        assert int(s.conn.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 3
+        assert int(s.conn.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 4
         after = snapshot(s)
         assert s.conn.execute("SELECT count(*) FROM passage").fetchone()[0] == passages
     assert [r[:8] for r in after] == [(*r[:6], r[6], 2 if r[0] == 1 else 0) for r in rows]
