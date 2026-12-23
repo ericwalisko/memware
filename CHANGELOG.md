@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Upgrade notes
+- **The first open after upgrading rebuilds the `turn` table** (schema version 4). Every row keeps
+  its id. It needs free disk space for a second copy of the turns while it runs.
+- **Turns already given a reused id cannot be detected.** If `derive` may have skipped some,
+  `memware derive --since 0` reads everything again.
+
+### Fixed
+- **A deleted turn's id is no longer issued to a new turn.** After deleting the newest turns,
+  `derive` could skip the next ones as already read, and a belief's `/turn/<id>` citation could
+  resolve to other text. A citation of a rewritten transcript's old turns now dangles (`memware
+  stats` counts it) instead of resolving to whatever took the id.
+- **`restore` takes the derive watermark back with the store.** Each snapshot now has a
+  `.derive.json` beside it. For a snapshot without one, `derive` reads again from the highest turn
+  its beliefs cite. A `--state` file of your own is not touched.
+
 ## [0.12.0] - 2026-12-22
 
 ### Upgrade notes
