@@ -8,10 +8,12 @@ captured atomically even while the store is in WAL mode and being written.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
 import sqlite3
+from collections.abc import Callable
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
@@ -25,6 +27,8 @@ from memware.ingest import (
     is_no_capture,
     no_capture_paths,
 )
+from memware.ledger import highest_cited_turn
+from memware.store import Store
 
 SNAPSHOT_GLOB = "memware-*.db"
 _SNAPSHOT_RE = re.compile(r"memware-(\d{8}-\d{6})\.db$")
@@ -35,19 +39,30 @@ def _now() -> datetime:
 
 
 def snapshot(store_path: str | os.PathLike[str], dest_dir: str | os.PathLike[str]) -> Path:
-    """Write a consistent snapshot of the store into ``dest_dir``; return its path."""
+    """Write a consistent snapshot of the store into ``dest_dir``; return its path.
+
+    Beside it goes the derive watermark of that moment, ``<snapshot>.derive.json``, for
+    :func:`restore`. It is read before the copy: a derive finishing in between then leaves it
+    low, which re-reads turns rather than skipping them."""
+    from memware import derive
+
     src = Path(store_path).expanduser()
     if not src.exists():
         raise FileNotFoundError(f"no store at {src}")
     dest = private_dir(Path(dest_dir).expanduser())
     out = dest / f"memware-{_now().strftime('%Y%m%d-%H%M%S')}.db"
     create_private(out)  # VACUUM INTO fills an empty file and keeps its 0600 (memware.fsperm)
+    watermark = derive.stored_watermark(derive.state_path(src)) or 0
     con = sqlite3.connect(str(src))
     try:
         con.execute("VACUUM INTO ?", (str(out),))  # atomic, self-contained, WAL-safe
     finally:
         con.close()
     tighten(out)
+    state = derive.state_path(out)
+    with contextlib.suppress(OSError):  # the snapshot stands; restore copes without this
+        derive.save_state(state, {"watermark": watermark})
+        tighten(state)
     return out
 
 
@@ -104,6 +119,7 @@ def apply_retention(dest_dir: str | os.PathLike[str], keep_days: list[int]) -> l
     for p in snaps:
         if p not in keep:  # includes anything older than the largest tier
             p.unlink(missing_ok=True)
+            p.with_name(p.name + ".derive.json").unlink(missing_ok=True)
             deleted.append(p)
     return deleted
 
@@ -213,20 +229,80 @@ def mirror_transcripts(
     return result
 
 
+def _query_int(db: Path, read: Callable[[sqlite3.Connection], int | None]) -> int:
+    """``read`` over the database at ``db``; 0 when there is no file or it cannot answer."""
+    if not db.exists():
+        return 0
+    try:
+        with contextlib.closing(sqlite3.connect(str(db))) as con:
+            return read(con) or 0
+    except sqlite3.Error:
+        return 0
+
+
+def _issued_turn_ids(db: Path) -> int:
+    """The highest turn id the store at ``db`` is known to have issued."""
+
+    def left(con: sqlite3.Connection) -> int | None:
+        return con.execute("SELECT max(id) FROM turn").fetchone()[0]  # type: ignore[no-any-return]
+
+    def counted(con: sqlite3.Connection) -> int | None:  # no such table before version 4
+        row = con.execute("SELECT seq FROM sqlite_sequence WHERE name='turn'").fetchone()
+        return row[0] if row else None
+
+    return max(_query_int(db, read) for read in (left, counted, highest_cited_turn))
+
+
+def _set_watermark(store: Path, watermark: int) -> None:
+    """Write ``watermark`` to the derive state beside ``store``, keeping the rest of it."""
+    from memware import derive
+
+    state = derive.state_path(store)
+    data = derive.load_state(state)
+    data["watermark"] = watermark
+    derive.save_state(state, data)
+
+
 def restore(snapshot_path: str | os.PathLike[str], store_path: str | os.PathLike[str]) -> Path:
     """Replace the store with a snapshot, after safety-copying the current store aside.
-    Returns the path of the safety copy of the previous store (or a note if none existed)."""
+    Returns the path of the safety copy of the previous store (or a note if none existed).
+
+    The derive watermark goes with the ledger: what was derived after the snapshot was taken is
+    not in it, so those turns have to be read again. A snapshot with no state beside it (an
+    older memware's, or a file copied alone) is taken to reflect the highest turn its beliefs
+    cite, and never raises the watermark. Turn ids carry on from the replaced store, so one it
+    issued is not issued to other text."""
+    from memware import derive
+
     snap = Path(snapshot_path).expanduser()
     if not snap.exists():
         raise FileNotFoundError(f"no snapshot at {snap}")
     store = Path(store_path).expanduser()
     private_dir(store.parent)
     backup_of_current = store.with_suffix(f".pre-restore-{_now().strftime('%Y%m%d-%H%M%S')}.db")
+    live = derive.stored_watermark(derive.state_path(store))
+    saved = derive.stored_watermark(derive.state_path(snap))
+    # read before the old write-ahead log goes
+    issued = max(_issued_turn_ids(store), live or 0, saved or 0)
     if store.exists():
         shutil.copy2(store, backup_of_current)
         tighten(backup_of_current)
+        if live is not None:  # so that restoring the safety copy takes its watermark back too
+            aside = derive.state_path(backup_of_current)
+            derive.save_state(aside, {"watermark": live})
+            tighten(aside)
+    # Only lowered before the store is replaced: a crash in between then has derive read some
+    # turns again, where a raised one would have the old store skip them.
+    if live is not None:
+        reflected = _query_int(snap, highest_cited_turn) if saved is None else saved
+        _set_watermark(store, min(live, reflected))
     for suffix in ("-wal", "-shm"):
         Path(str(store) + suffix).unlink(missing_ok=True)  # drop stale WAL of the old store
     shutil.copy2(snap, store)
     tighten_store(store)  # a snapshot an older memware wrote is 0644, and copy2 keeps its mode
+    if issued:
+        with Store(store) as restored:
+            restored.reserve_turn_ids(issued)
+    if saved is not None:  # the restored ledger reflects exactly this, higher or lower
+        _set_watermark(store, saved)
     return backup_of_current

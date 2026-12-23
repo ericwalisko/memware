@@ -15,7 +15,33 @@ from typing import Any
 from memware.fsperm import PRIVATE_DIR, create_private, private_dir, tighten, tighten_store
 from memware.residue import FTS_TABLES, deleted_terms
 
-SCHEMA = """
+# AUTOINCREMENT, so a deleted turn's id is never issued again: the derive watermark and every
+# memware:session/<id>/turn/<n> pointer take an id to name one turn for good.
+_TURN_TABLE = """CREATE TABLE IF NOT EXISTS turn (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  session   TEXT NOT NULL,
+  seq       INTEGER NOT NULL,
+  ts        TEXT,
+  role      TEXT NOT NULL,
+  text      TEXT NOT NULL,
+  source    TEXT NOT NULL,
+  harness   TEXT NOT NULL,
+  use_count INTEGER NOT NULL DEFAULT 0,
+  last_used TEXT,
+  -- What started the session, as the harness recorded it: Claude Code writes "cli" for an
+  -- interactive session and "sdk-cli" for `claude -p`. NULL when the parser cannot know.
+  entrypoint TEXT,
+  UNIQUE(source, seq)
+)"""
+_TURN_INDEX = "CREATE INDEX IF NOT EXISTS turn_session_idx ON turn(session, seq)"
+_TURN_TRIGGER = """CREATE TRIGGER IF NOT EXISTS turn_ad_passages AFTER DELETE ON turn BEGIN
+  DELETE FROM passage WHERE turn_id = old.id;
+END"""
+_TURN_COLUMNS = (
+    "id, session, seq, ts, role, text, source, harness, use_count, last_used, entrypoint"
+)
+
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS belief (
   id            INTEGER PRIMARY KEY,
   key           TEXT NOT NULL,
@@ -51,23 +77,8 @@ CREATE TRIGGER IF NOT EXISTS belief_au AFTER UPDATE OF subject, relation, value 
   VALUES (new.id, new.subject, new.relation, new.value);
 END;
 
-CREATE TABLE IF NOT EXISTS turn (
-  id        INTEGER PRIMARY KEY,
-  session   TEXT NOT NULL,
-  seq       INTEGER NOT NULL,
-  ts        TEXT,
-  role      TEXT NOT NULL,
-  text      TEXT NOT NULL,
-  source    TEXT NOT NULL,
-  harness   TEXT NOT NULL,
-  use_count INTEGER NOT NULL DEFAULT 0,
-  last_used TEXT,
-  -- What started the session, as the harness recorded it: Claude Code writes "cli" for an
-  -- interactive session and "sdk-cli" for `claude -p`. NULL when the parser cannot know.
-  entrypoint TEXT,
-  UNIQUE(source, seq)
-);
-CREATE INDEX IF NOT EXISTS turn_session_idx ON turn(session, seq);
+{_TURN_TABLE};
+{_TURN_INDEX};
 
 -- Turns are ranked through their passages (see memware.passage): a ~400-token
 -- span of one turn, anchored by turn_id and start_char. Only passages are
@@ -90,9 +101,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS passage_ad AFTER DELETE ON passage BEGIN
   INSERT INTO passage_fts(passage_fts, rowid, text) VALUES ('delete', old.id, old.text);
 END;
-CREATE TRIGGER IF NOT EXISTS turn_ad_passages AFTER DELETE ON turn BEGIN
-  DELETE FROM passage WHERE turn_id = old.id;
-END;
+{_TURN_TRIGGER};
 
 CREATE TABLE IF NOT EXISTS cursor (
   source     TEXT PRIMARY KEY,
@@ -154,7 +163,7 @@ def _default_db_path() -> Path:
 
 DEFAULT_DB = _default_db_path()
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 """Bumped when an existing file needs work beyond ``CREATE ... IF NOT EXISTS``.
 
 1. Passages replace whole-turn FTS: ``turn_fts`` is dropped and every existing
@@ -168,6 +177,9 @@ SCHEMA_VERSION = 3
    interactive sessions only. The column is added, and the Claude Code turns already indexed
    take the entrypoint their transcript records, if the transcript is still on disk
    (:meth:`Store.backfill_entrypoints`). No row is removed.
+4. ``turn`` is rebuilt with ``AUTOINCREMENT``, keeping every row and id, so the id of a deleted
+   turn is never issued again. The sequence starts past every id the store is known to have
+   issued: the highest one left, the highest a belief cites and the derive watermark.
 """
 
 BOILERPLATE_PREFIXES: tuple[str, ...] = (
@@ -331,6 +343,8 @@ class Store:
                 if "entrypoint" not in columns:  # a store created at version 3 already has it
                     self.conn.execute("ALTER TABLE turn ADD COLUMN entrypoint TEXT")
                 self.backfill_entrypoints()
+            if version < 4:
+                self._stop_reusing_turn_ids()
             self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         except BaseException:
             self.conn.execute("ROLLBACK")
@@ -338,6 +352,41 @@ class Store:
         finally:
             if self.conn.in_transaction:
                 self.conn.execute("COMMIT")
+
+    def _stop_reusing_turn_ids(self) -> None:
+        """Version 4, inside :meth:`_migrate`'s transaction. SQLite cannot add ``AUTOINCREMENT``
+        to a table, so ``turn`` is copied into a new one; its index and trigger go with the old
+        table and are made again. A table that already has it, in a new store or one another
+        process just upgraded, is not copied."""
+        from memware.ledger import highest_cited_turn
+
+        table = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='turn'"
+        ).fetchone()[0]
+        if "AUTOINCREMENT" not in table:
+            new = _TURN_TABLE.replace("IF NOT EXISTS turn (", "turn_new (")
+            self.conn.execute(new)
+            self.conn.execute(
+                f"INSERT INTO turn_new({_TURN_COLUMNS}) SELECT {_TURN_COLUMNS} FROM turn"
+            )
+            self.conn.execute("DROP TABLE turn")  # fires no delete trigger: passages stay
+            self.conn.execute("ALTER TABLE turn_new RENAME TO turn")
+            self.conn.execute(_TURN_INDEX)
+            self.conn.execute(_TURN_TRIGGER)
+        watermark = None
+        if str(self.path) != ":memory:":
+            from memware.derive import state_path, stored_watermark
+
+            watermark = stored_watermark(state_path(self.path))
+        self.reserve_turn_ids(max(highest_cited_turn(self.conn), watermark or 0))
+
+    def reserve_turn_ids(self, up_to: int) -> None:
+        """Never issue a turn id at or below ``up_to``. The sequence only moves forward."""
+        raised = self.conn.execute(
+            "UPDATE sqlite_sequence SET seq=max(seq, ?) WHERE name='turn'", (up_to,)
+        )
+        if not raised.rowcount:  # no turn was ever inserted
+            self.conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('turn', ?)", (up_to,))
 
     def _safety_snapshot(self, from_version: int) -> None:
         """Before a schema migration alters an existing store, snapshot it to the configured

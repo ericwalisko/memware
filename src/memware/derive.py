@@ -819,6 +819,14 @@ def load_state(path: Path) -> dict[str, Any]:
     return data
 
 
+def stored_watermark(path: Path) -> int | None:
+    """The watermark the state file holds; None when there is no file or it cannot be read."""
+    try:
+        return int(load_state(path)["watermark"]) if path.exists() else None
+    except (OSError, TypeError, ValueError):
+        return None
+
+
 def save_state(path: Path, state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
