@@ -12,6 +12,8 @@ import os
 import re
 import shutil
 import sqlite3
+import time
+from contextlib import closing
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
@@ -25,6 +27,7 @@ from memware.ingest import (
     is_no_capture,
     no_capture_paths,
 )
+from memware.store import BUSY_TIMEOUT_MS
 
 SNAPSHOT_GLOB = "memware-*.db"
 _SNAPSHOT_RE = re.compile(r"memware-(\d{8}-\d{6})\.db$")
@@ -213,20 +216,92 @@ def mirror_transcripts(
     return result
 
 
+RESTORE_WAIT_MS = BUSY_TIMEOUT_MS
+"""How long a restore waits for another connection's lock on the store before giving up."""
+
+
+def _check_snapshot(snap: Path) -> None:
+    """Raise ValueError unless ``snap`` is a readable, sound SQLite database."""
+    problem = "it is empty"  # SQLite would read an empty file as an empty database
+    if snap.stat().st_size:
+        try:
+            with closing(sqlite3.connect(snap)) as con:
+                problem = str(con.execute("PRAGMA quick_check").fetchone()[0])
+        except sqlite3.DatabaseError as e:
+            problem = str(e)
+    if problem != "ok":
+        raise ValueError(f"{snap} is not a usable snapshot ({problem}); nothing was changed")
+
+
+def _set_aside(store: Path, wanted: Path) -> tuple[Path, bool]:
+    """Copy the store to ``wanted``, or to a numbered name beside it if that one is taken. Returns
+    the copy and whether SQLite could read the store.
+
+    ``VACUUM INTO`` reads through the write-ahead log, where committed rows can sit for as long
+    as any connection is open; copying the main file alone leaves them out. A store SQLite cannot
+    read is copied byte for byte, with its log."""
+    copy, n = wanted, 0
+    while not create_private(copy):  # never write over an earlier safety copy
+        n += 1
+        copy = wanted.with_name(f"{wanted.stem}-{n}.db")
+    try:
+        with closing(sqlite3.connect(store, timeout=RESTORE_WAIT_MS / 1000)) as con:
+            try:
+                con.execute("VACUUM INTO ?", (str(copy),))
+            except sqlite3.OperationalError:
+                raise  # locked or out of disk, not damaged: the restore must not go on
+            except sqlite3.DatabaseError:
+                # copied while the connection is open: closing the last one can remove the log
+                for suffix in ("", "-wal", "-journal"):
+                    part = Path(f"{store}{suffix}")
+                    if part.exists():
+                        create_private(f"{copy}{suffix}")
+                        shutil.copyfile(part, f"{copy}{suffix}")
+                return copy, False
+    except BaseException:
+        copy.unlink(missing_ok=True)
+        raise
+    return copy, True
+
+
+def _write_into(snap: Path, store: Path) -> None:
+    """Replace the store's contents with the snapshot's through SQLite's backup API: one
+    transaction under SQLite's locks, so a failure leaves the store as it was, and a client that
+    has it open goes on to read the restored rows."""
+    deadline = time.monotonic() + RESTORE_WAIT_MS / 1000
+
+    def give_up(status: int, _remaining: int, _total: int) -> None:
+        # Connection.backup retries a locked database for ever unless this raises
+        locked = status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+        if locked and time.monotonic() >= deadline:
+            raise sqlite3.OperationalError(
+                "database is locked: close Claude Code and other memware clients, then restore again"
+            )
+
+    create_private(store)
+    with closing(sqlite3.connect(snap)) as src, closing(sqlite3.connect(store, timeout=0.1)) as dst:
+        page_size = "PRAGMA page_size"
+        if src.execute(page_size).fetchone() != dst.execute(page_size).fetchone():
+            # a database in WAL mode cannot change page size; this raises if a client has it open
+            dst.execute("PRAGMA journal_mode=DELETE")
+        src.backup(dst, progress=give_up, sleep=0.05)
+
+
 def restore(snapshot_path: str | os.PathLike[str], store_path: str | os.PathLike[str]) -> Path:
     """Replace the store with a snapshot, after safety-copying the current store aside.
     Returns the path of the safety copy of the previous store (or a note if none existed)."""
     snap = Path(snapshot_path).expanduser()
     if not snap.exists():
         raise FileNotFoundError(f"no snapshot at {snap}")
+    _check_snapshot(snap)
     store = Path(store_path).expanduser()
     private_dir(store.parent)
     backup_of_current = store.with_suffix(f".pre-restore-{_now().strftime('%Y%m%d-%H%M%S')}.db")
     if store.exists():
-        shutil.copy2(store, backup_of_current)
-        tighten(backup_of_current)
-    for suffix in ("-wal", "-shm"):
-        Path(str(store) + suffix).unlink(missing_ok=True)  # drop stale WAL of the old store
-    shutil.copy2(snap, store)
-    tighten_store(store)  # a snapshot an older memware wrote is 0644, and copy2 keeps its mode
+        backup_of_current, readable = _set_aside(store, backup_of_current)
+        if not readable:  # SQLite cannot write into it either, and its bytes are saved
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                Path(f"{store}{suffix}").unlink(missing_ok=True)
+    _write_into(snap, store)
+    tighten_store(store)
     return backup_of_current

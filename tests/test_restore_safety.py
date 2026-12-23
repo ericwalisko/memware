@@ -1,0 +1,125 @@
+"""Restore is the recovery path, so it must not lose what it replaces: the safety copy holds every
+committed row, including those still only in the write-ahead log, and a restore that cannot finish
+leaves the store as it was."""
+
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from memware import backup as bk
+from memware.cli import main
+from memware.store import Store
+
+MARKER = "committed after the snapshot, still only in the write-ahead log"
+
+
+def _add_turn(conn: sqlite3.Connection, seq: int, text: str) -> None:
+    conn.execute(
+        "INSERT INTO turn(session,seq,ts,role,text,source,harness) "
+        "VALUES ('s',?,'t','assistant',?,'x','claude-code')",
+        (seq, text),
+    )
+
+
+def _texts(db: Path) -> list[str]:
+    with closing(sqlite3.connect(db)) as c:
+        return [r[0] for r in c.execute("SELECT text FROM turn ORDER BY seq")]
+
+
+def _store_and_snapshot(tmp_path: Path) -> tuple[Path, Path]:
+    db = tmp_path / "m.db"
+    with Store(db) as s:
+        _add_turn(s.conn, 0, "in the snapshot")
+    return db, bk.snapshot(db, tmp_path / "backups")
+
+
+def test_the_safety_copy_holds_commits_that_are_only_in_the_wal(tmp_path):
+    db, snap = _store_and_snapshot(tmp_path)
+    with closing(sqlite3.connect(db, isolation_level=None)) as client:
+        client.execute("PRAGMA wal_autocheckpoint=0")
+        _add_turn(client, 1, MARKER)
+        assert Path(f"{db}-wal").stat().st_size > 0
+
+        safety = bk.restore(snap, db)
+
+        assert _texts(safety) == ["in the snapshot", MARKER]
+        # the client that stayed open reads the restored store, not the one it had
+        assert [r[0] for r in client.execute("SELECT text FROM turn")] == ["in the snapshot"]
+    assert _texts(db) == ["in the snapshot"]
+
+
+@pytest.mark.parametrize("content", [b"", b"not a database " * 100], ids=["empty", "garbage"])
+def test_a_snapshot_that_is_not_a_database_leaves_the_store_alone(tmp_path, content):
+    db, _ = _store_and_snapshot(tmp_path)
+    bad = tmp_path / "memware-20260101-000000.db"
+    bad.write_bytes(content)
+    with pytest.raises(ValueError, match="nothing was changed"):
+        bk.restore(bad, db)
+    assert _texts(db) == ["in the snapshot"]
+    assert not list(tmp_path.glob("*.pre-restore-*"))
+
+
+def test_restore_gives_up_on_a_locked_store_and_leaves_it_alone(tmp_path, monkeypatch):
+    db, snap = _store_and_snapshot(tmp_path)
+    monkeypatch.setattr(bk, "RESTORE_WAIT_MS", 300, raising=False)
+    with closing(sqlite3.connect(db, isolation_level=None)) as writer:
+        _add_turn(writer, 1, MARKER)
+        writer.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            bk.restore(snap, db)
+        writer.execute("ROLLBACK")
+    assert _texts(db) == ["in the snapshot", MARKER]
+
+
+def test_a_damaged_store_is_set_aside_byte_for_byte_and_replaced(tmp_path):
+    db, snap = _store_and_snapshot(tmp_path)
+    damaged = b"not a database " * 100
+    db.write_bytes(damaged)
+    Path(f"{db}-wal").write_bytes(b"old log")
+
+    safety = bk.restore(snap, db)
+
+    assert safety.read_bytes() == damaged
+    assert Path(f"{safety}-wal").read_bytes() == b"old log"
+    assert _texts(db) == ["in the snapshot"]
+
+
+def test_a_second_restore_in_the_same_second_keeps_the_first_safety_copy(tmp_path, monkeypatch):
+    db, snap = _store_and_snapshot(tmp_path)
+    frozen = bk._now()
+    monkeypatch.setattr(bk, "_now", lambda: frozen)
+    with Store(db) as s:
+        _add_turn(s.conn, 1, MARKER)
+
+    first = bk.restore(snap, db)
+    second = bk.restore(snap, db)
+
+    assert first != second
+    assert _texts(first) == ["in the snapshot", MARKER]
+    assert _texts(second) == ["in the snapshot"]
+
+
+def test_the_restore_command_reports_a_bad_snapshot_and_exits_2(tmp_path, capsys):
+    db, _ = _store_and_snapshot(tmp_path)
+    bad = tmp_path / "memware-20260101-000000.db"
+    bad.write_bytes(b"")
+    assert main(["--db", str(db), "restore", "--from", str(bad)]) == 2
+    assert "restore failed" in capsys.readouterr().err
+
+
+def test_a_snapshot_with_another_page_size_still_restores(tmp_path):
+    db, snap = _store_and_snapshot(tmp_path)
+    with closing(sqlite3.connect(snap, isolation_level=None)) as c:
+        c.execute("PRAGMA journal_mode=DELETE")
+        c.execute("PRAGMA page_size=1024")
+        c.execute("VACUUM")
+        assert c.execute("PRAGMA page_size").fetchone()[0] == 1024
+    with Store(db) as s:
+        _add_turn(s.conn, 1, MARKER)
+
+    safety = bk.restore(snap, db)
+
+    assert _texts(safety) == ["in the snapshot", MARKER]
+    assert _texts(db) == ["in the snapshot"]
