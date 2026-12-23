@@ -297,6 +297,7 @@ def restore(snapshot_path: str | os.PathLike[str], store_path: str | os.PathLike
     store = Path(store_path).expanduser()
     private_dir(store.parent)
     backup_of_current = store.with_suffix(f".pre-restore-{_now().strftime('%Y%m%d-%H%M%S')}.db")
+    store = store.resolve()  # through a link: SQLite keeps the -wal beside the real file
     if store.exists():
         backup_of_current, readable = _set_aside(store, backup_of_current)
         if not readable:  # SQLite cannot write into it either, and its bytes are saved

@@ -2,6 +2,7 @@
 committed row, including those still only in the write-ahead log, and a restore that cannot finish
 leaves the store as it was."""
 
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -83,6 +84,38 @@ def test_a_damaged_store_is_set_aside_byte_for_byte_and_replaced(tmp_path):
 
     assert safety.read_bytes() == damaged
     assert Path(f"{safety}-wal").read_bytes() == b"old log"
+    assert _texts(db) == ["in the snapshot"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks need privileges on Windows")
+def test_a_damaged_store_behind_a_link_keeps_its_log_and_the_link(tmp_path):
+    db, snap = _store_and_snapshot(tmp_path)
+    link = tmp_path / "link.db"
+    link.symlink_to(db)
+    damaged = b"not a database " * 100
+    db.write_bytes(damaged)
+    Path(f"{db}-wal").write_bytes(b"old log")
+
+    safety = bk.restore(snap, link)
+
+    assert safety.read_bytes() == damaged
+    assert Path(f"{safety}-wal").read_bytes() == b"old log"
+    assert link.is_symlink()
+    assert _texts(db) == ["in the snapshot"]
+
+
+def test_a_log_left_by_a_deleted_store_does_not_reach_the_restored_one(tmp_path):
+    db, snap = _store_and_snapshot(tmp_path)
+    wal = Path(f"{db}-wal")
+    with closing(sqlite3.connect(db, isolation_level=None)) as client:
+        client.execute("PRAGMA wal_autocheckpoint=0")
+        _add_turn(client, 1, MARKER)
+        left_behind = wal.read_bytes()
+    db.unlink()
+    wal.write_bytes(left_behind)
+
+    bk.restore(snap, db)
+
     assert _texts(db) == ["in the snapshot"]
 
 
