@@ -10,7 +10,8 @@ All notable changes to this project are documented here. The format follows
 - **The first open after upgrading rebuilds the `turn` table** (schema version 4). Every row keeps
   its id. It needs free disk space for a second copy of the turns while it runs.
 - **Turns already given a reused id cannot be detected.** If `derive` may have skipped some,
-  `memware derive --since 0` reads everything again.
+  `memware derive --since 0 --apply` reads from the start. A capped run prints the `--since N`
+  that reads on, so repeat with it until a run is not capped.
 
 ### Fixed
 - **A deleted turn's id is no longer issued to a new turn.** After deleting the newest turns,

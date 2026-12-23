@@ -253,22 +253,13 @@ def _issued_turn_ids(db: Path) -> int:
     return max(_query_int(db, read) for read in (left, counted, highest_cited_turn))
 
 
-def _restore_watermark(snap: Path, store: Path) -> None:
-    """Set the derive watermark beside ``store`` back to what ``snap``'s ledger reflects: what
-    was derived after it was taken is not in it, so those turns have to be read again. A
-    snapshot with no state beside it (an older memware's, or a file copied alone) is taken to
-    reflect the highest turn its beliefs cite. The watermark is never raised over a live one."""
+def _set_watermark(store: Path, watermark: int) -> None:
+    """Write ``watermark`` to the derive state beside ``store``, keeping the rest of it."""
     from memware import derive
 
     state = derive.state_path(store)
-    live = derive.stored_watermark(state)
-    saved = derive.stored_watermark(derive.state_path(snap))
-    if saved is None:
-        if live is None:
-            return  # nothing derived is on record: derive reads from the start
-        saved = _query_int(snap, highest_cited_turn)
     data = derive.load_state(state)
-    data["watermark"] = saved if live is None else min(live, saved)
+    data["watermark"] = watermark
     derive.save_state(state, data)
 
 
@@ -276,8 +267,11 @@ def restore(snapshot_path: str | os.PathLike[str], store_path: str | os.PathLike
     """Replace the store with a snapshot, after safety-copying the current store aside.
     Returns the path of the safety copy of the previous store (or a note if none existed).
 
-    The derive watermark goes back with the ledger (:func:`_restore_watermark`), and turn ids
-    carry on from the replaced store, so one it issued is not issued to other text."""
+    The derive watermark goes with the ledger: what was derived after the snapshot was taken is
+    not in it, so those turns have to be read again. A snapshot with no state beside it (an
+    older memware's, or a file copied alone) is taken to reflect the highest turn its beliefs
+    cite, and never raises the watermark. Turn ids carry on from the replaced store, so one it
+    issued is not issued to other text."""
     from memware import derive
 
     snap = Path(snapshot_path).expanduser()
@@ -287,17 +281,21 @@ def restore(snapshot_path: str | os.PathLike[str], store_path: str | os.PathLike
     private_dir(store.parent)
     backup_of_current = store.with_suffix(f".pre-restore-{_now().strftime('%Y%m%d-%H%M%S')}.db")
     live = derive.stored_watermark(derive.state_path(store))
+    saved = derive.stored_watermark(derive.state_path(snap))
     # read before the old write-ahead log goes
-    issued = max(_issued_turn_ids(store), live or 0)
+    issued = max(_issued_turn_ids(store), live or 0, saved or 0)
     if store.exists():
         shutil.copy2(store, backup_of_current)
         tighten(backup_of_current)
         if live is not None:  # so that restoring the safety copy takes its watermark back too
-            saved = derive.state_path(backup_of_current)
-            derive.save_state(saved, {"watermark": live})
-            tighten(saved)
-    # before the store is replaced: a crash in between only has derive read some turns again
-    _restore_watermark(snap, store)
+            aside = derive.state_path(backup_of_current)
+            derive.save_state(aside, {"watermark": live})
+            tighten(aside)
+    # Only lowered before the store is replaced: a crash in between then has derive read some
+    # turns again, where a raised one would have the old store skip them.
+    if live is not None:
+        reflected = _query_int(snap, highest_cited_turn) if saved is None else saved
+        _set_watermark(store, min(live, reflected))
     for suffix in ("-wal", "-shm"):
         Path(str(store) + suffix).unlink(missing_ok=True)  # drop stale WAL of the old store
     shutil.copy2(snap, store)
@@ -305,4 +303,6 @@ def restore(snapshot_path: str | os.PathLike[str], store_path: str | os.PathLike
     if issued:
         with Store(store) as restored:
             restored.reserve_turn_ids(issued)
+    if saved is not None:  # the restored ledger reflects exactly this, higher or lower
+        _set_watermark(store, saved)
     return backup_of_current

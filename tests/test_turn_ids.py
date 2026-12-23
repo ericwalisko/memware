@@ -4,6 +4,7 @@ on it."""
 from __future__ import annotations
 
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -155,6 +156,52 @@ def test_after_a_wipe_the_watermark_comes_back_from_the_snapshot(tmp_path: Path)
     bk.restore(snap, db)
 
     assert _watermark(db) == 1
+
+
+def test_restoring_the_safety_copy_brings_its_watermark_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    db = tmp_path / "s.db"
+    with Store(db) as s:
+        for n in (1, 2, 3):
+            _add(s, n, f"turn {n}")
+    _derived_to(db, 1)
+    snap = bk.snapshot(db, tmp_path / "backups")
+    _derived_to(db, 3)
+    clock = iter(datetime(2026, 1, 1, 0, 0, n, tzinfo=UTC) for n in range(10))
+    monkeypatch.setattr(bk, "_now", lambda: next(clock))  # safety copies are named by the second
+
+    previous = bk.restore(snap, db)
+    assert _watermark(db) == 1
+    bk.restore(previous, db)
+
+    assert _watermark(db) == 3
+
+
+def test_a_restore_that_fails_to_copy_leaves_the_store_and_does_not_raise_the_watermark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    db = tmp_path / "s.db"
+    with Store(db) as s:
+        for n in (1, 2, 3):
+            _add(s, n, f"turn {n}")
+    _derived_to(db, 3)
+    snap = bk.snapshot(db, tmp_path / "backups")
+    _derived_to(db, 1)  # below the snapshot's
+    copy = bk.shutil.copy2
+
+    def fail_on_the_snapshot(src: Path, dst: Path) -> None:
+        if src == snap:
+            raise OSError("disk full")
+        copy(src, dst)
+
+    monkeypatch.setattr(bk.shutil, "copy2", fail_on_the_snapshot)
+    with pytest.raises(OSError, match="disk full"):
+        bk.restore(snap, db)
+
+    assert _watermark(db) == 1
+    with Store(db) as s:
+        assert s.stats()["turns"] == 3
 
 
 def test_retention_removes_the_watermark_with_its_snapshot(tmp_path: Path):
