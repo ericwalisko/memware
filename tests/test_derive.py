@@ -304,17 +304,120 @@ def test_apply_writes_through_the_ledger_and_advances_the_watermark(
     assert prov.usage.calls == 0
 
 
-def test_a_provider_failure_writes_nothing(db, tmp_path, monkeypatch):
-    class Dead(StubProvider):
-        def complete(self, system, user, timeout=120):
-            raise RuntimeError("endpoint down")
+# ── a failed model call never moves the watermark past its excerpts ────
+class FailingOn(StubProvider):
+    """Raises on every call whose prompt holds ``fail_on``; answers the rest."""
 
-    monkeypatch.setattr(md, "make_provider", lambda name, env, model=None: Dead([]))
+    def __init__(self, answers, fail_on):
+        super().__init__(answers)
+        self.fail_on = fail_on
+
+    def complete(self, system, user, timeout=120):
+        if self.fail_on in user:
+            raise OSError("endpoint down")
+        return super().complete(system, user, timeout)
+
+
+def failing(monkeypatch, answers, fail_on, chunk):
+    prov = FailingOn(answers, fail_on)
+    prov.chunk = chunk
+    monkeypatch.setattr(md, "make_provider", lambda name, env, model=None: prov)
+    monkeypatch.setattr(md.time, "sleep", lambda *_: None)
+    return prov
+
+
+def beliefs(db: str) -> list[str]:
+    with Store(db) as s:
+        return [r[0] for r in s.conn.execute("SELECT value FROM belief ORDER BY id")]
+
+
+@pytest.mark.parametrize("failure", ["network", "http-500", "unusable-reply"])
+def test_a_provider_failure_fails_the_run_and_advances_nothing(db, tmp_path, monkeypatch, failure):
+    import urllib.error
+
+    def urlopen(req, timeout=0):
+        if failure == "network":
+            raise urllib.error.URLError("connection refused")
+        if failure == "http-500":
+            raise urllib.error.HTTPError(req.full_url, 500, "Server Error", {}, None)
+        reply = {"choices": [{"message": {"content": "I found no facts here."}}]}
+        return io.BytesIO(json.dumps(reply).encode())
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setenv("OPENAI_MODEL", "m")
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    monkeypatch.setattr(md.urllib.request, "urlopen", urlopen)
     monkeypatch.setattr(md.time, "sleep", lambda *_: None)
     state = tmp_path / "state.json"
-    assert main(["--db", db, "derive", "--state", str(state), "--apply"]) == 0
+    assert _derive(db, state, "--provider", "openai", "--apply") == md.EXIT_FAIL
+    saved = json.loads(state.read_text())
+    assert saved["watermark"] == 0 and saved["runs"] == 0 and saved["last_run"] is None
+    assert saved["last_error"] == "ExtractionIncomplete"
+    assert beliefs(db) == []
+
+
+def test_a_failed_chunk_keeps_the_finished_ones_and_is_retried(db, tmp_path, monkeypatch):
+    failing(monkeypatch, [[KEEP_ENGINE]], fail_on="deepseek", chunk=1)
+    state = tmp_path / "state.json"
+    assert _derive(db, state, "--apply") == md.EXIT_FAIL
+    assert beliefs(db) == ["0.11.0"]
+    saved = json.loads(state.read_text())
+    assert saved["watermark"] == 2 and saved["runs"] == 0  # turn 3 is the one that failed
+    prov = stub(monkeypatch, [[{**KEEP_PROXY, "n": 1}]], chunk=1)
+    assert _derive(db, state, "--apply") == 0
+    assert len(prov.prompts) == 1 and "pinned" not in prov.prompts[0]
+    assert beliefs(db) == ["0.11.0", "127.0.0.1:3119"]
+    assert json.loads(state.read_text())["watermark"] == 4
+
+
+def test_the_watermark_stops_before_an_unread_turn_of_an_earlier_session(tmp_path, monkeypatch):
+    """Excerpts go up session by session, so turn ids interleave across calls: session a holds
+    turns 1 and 3, session b turn 2. With b's call failed, turn 3 is past the watermark and is
+    left for the retry, or it would be written twice."""
+    db = str(tmp_path / "m.db")
+    texts = [
+        ("a", 1, ENGINE),
+        ("b", 1, PROXY),
+        ("a", 2, "The retry limit is now set to 5 for the ingest worker."),
+    ]
     with Store(db) as s:
-        assert s.conn.execute("SELECT count(*) FROM belief").fetchone()[0] == 0
+        s.conn.executemany(
+            "INSERT INTO turn(id,session,seq,ts,role,text,source,harness) "
+            "VALUES (?,?,?,NULL,'user',?,?,'generic')",
+            [(i, s_id, seq, text, f"{s_id}.jsonl") for i, (s_id, seq, text) in enumerate(texts, 1)],
+        )
+        s.conn.commit()
+    retry = md.regions_from_texts([texts[2][2]])[0]
+    keep_retry = _keep(2, retry, "ingest worker", "retry limit", "5")
+    failing(monkeypatch, [[KEEP_ENGINE, keep_retry]], fail_on="deepseek", chunk=2)
+    state = tmp_path / "state.json"
+    assert _derive(db, state, "--apply") == md.EXIT_FAIL
+    assert beliefs(db) == ["0.11.0"]
+    assert json.loads(state.read_text())["watermark"] == 1
+    stub(
+        monkeypatch,
+        [[{**KEEP_PROXY, "n": 1}, {**keep_retry, "n": 2}]],
+        chunk=24,
+    )
+    assert _derive(db, state, "--apply") == 0
+    assert beliefs(db) == ["0.11.0", "127.0.0.1:3119", "5"]
+    assert json.loads(state.read_text())["watermark"] == 3
+
+
+def test_a_failed_re_derive_never_moves_the_watermark_back(db, tmp_path, monkeypatch):
+    state = tmp_path / "state.json"
+    md.save_state(state, {"watermark": 4, "runs": 1, "last_run": "2026-09-01T00:00:00Z"})
+    failing(monkeypatch, [[KEEP_ENGINE]], fail_on="deepseek", chunk=1)
+    assert _derive(db, state, "--apply", "--since", "0") == md.EXIT_FAIL
+    saved = json.loads(state.read_text())
+    assert saved["watermark"] == 4 and saved["runs"] == 1
+
+
+def test_a_dry_run_with_a_failed_chunk_exits_1_and_writes_nothing(db, tmp_path, monkeypatch):
+    failing(monkeypatch, [[KEEP_ENGINE]], fail_on="deepseek", chunk=1)
+    state = tmp_path / "state.json"
+    assert _derive(db, state) == md.EXIT_FAIL
+    assert not state.exists() and beliefs(db) == []
 
 
 def test_if_stale_skips_a_recent_run_and_auto_needs_the_config(db, tmp_path, monkeypatch, capsys):
@@ -627,8 +730,8 @@ PROXY = "We switched to deepseek-v4-flash. The proxy lives at 127.0.0.1:3119."
 
 
 def forbid_network(monkeypatch):
-    """subprocess.run and urlopen both raise AND record: ``_call_chunk`` swallows a chunk's
-    exception and retries, so a raise alone would not fail a run that leaked."""
+    """subprocess.run and urlopen both raise AND record: ``_call_chunk`` turns a chunk's
+    exception into its own after a retry, so the record is what names the leak."""
     calls = []
 
     def refuse(*args, **kwargs):
