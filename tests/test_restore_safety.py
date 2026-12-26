@@ -5,6 +5,7 @@ leaves the store as it was."""
 import errno
 import os
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -125,10 +126,11 @@ def test_a_failure_while_replacing_a_damaged_store_leaves_its_files(tmp_path, mo
     db.write_bytes(damaged)
     Path(f"{db}-wal").write_bytes(b"old log")
 
-    def full(fd):
+    def full(snap, store):
+        assert store != db  # the new file is built beside it
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(os, "fsync", full)
+    monkeypatch.setattr(bk, "_write_into", full)
     with pytest.raises(OSError, match="No space"):
         bk.restore(snap, db)
 
@@ -195,11 +197,61 @@ def test_a_partly_damaged_store_keeps_the_commits_in_its_log(tmp_path, client_op
         client.close()
         db = dead
 
-    safety = bk.restore(snap, db)
+    if client_open and sys.platform == "win32":  # which deletes no file that is open
+        before = db.read_bytes()
+        with pytest.raises(PermissionError, match="close Claude Code"):
+            bk.restore(snap, db)
+        assert db.read_bytes() == before and Path(f"{db}-wal").stat().st_size
+        (safety,) = tmp_path.glob("m.pre-restore-*.db")
+    else:
+        safety = bk.restore(snap, db)
+        assert len(_texts(db)) == 200
 
     client.close()
     assert _last(safety) == (MARKER,)
-    assert len(_texts(db)) == 200
+
+
+def test_an_emptied_store_keeps_the_log_beside_it(tmp_path):
+    db, snap = _store_and_snapshot(tmp_path)
+    db.write_bytes(b"")
+    Path(f"{db}-wal").write_bytes(b"old log")
+    safety = bk.restore(snap, db)
+    assert Path(f"{safety}-wal").read_bytes() == b"old log"
+    assert _texts(db) == ["in the snapshot"]
+
+
+def test_a_store_missing_only_its_last_free_page_is_restored_over(tmp_path):
+    """SQLite vacuums such a file into a whole copy, and refuses to open it for writing."""
+    db, snap = _store_and_snapshot(tmp_path)
+    with Store(db) as s:
+        for n in range(1, 200):
+            _add_turn(s.conn, n, f"row {n:04} " + "x" * 200)
+        s.conn.execute("DELETE FROM turn WHERE seq > 0")
+    os.truncate(db, db.stat().st_size - 4096)
+    safety = bk.restore(snap, db)
+    assert _texts(safety) == ["in the snapshot"] and _texts(db) == ["in the snapshot"]
+
+
+def test_a_log_that_cannot_go_back_stays_beside_the_copy(tmp_path, monkeypatch):
+    db, snap = _store_and_snapshot(tmp_path)
+    db.write_bytes(b"not a database " * 100)
+    Path(f"{db}-wal").write_bytes(b"old log")
+    copy = bk.shutil.copyfile
+
+    def full(src, dst):
+        if Path(src).name == "m.db":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return copy(src, dst)
+
+    def refuse(src, dst):
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr(bk.shutil, "copyfile", full)
+    monkeypatch.setattr(bk.shutil, "move", refuse)
+    with pytest.raises(OSError, match="No space"):
+        bk.restore(snap, db)
+    (log,) = tmp_path.glob("m.pre-restore-*.db-wal")
+    assert log.read_bytes() == b"old log"
 
 
 def test_a_full_disk_while_copying_a_partly_damaged_store_is_what_gets_reported(
