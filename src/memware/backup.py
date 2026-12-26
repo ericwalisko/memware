@@ -101,7 +101,8 @@ def snapshot(store_path: str | os.PathLike[str], dest_dir: str | os.PathLike[str
     if not src.exists():
         raise FileNotFoundError(f"no store at {src}")
     dest = private_dir(Path(dest_dir).expanduser())
-    _clear_partials(dest)  # before the copy: one as large as the store may be what fills the disk
+    # Before the copy is made: an old one as large as the store may be what fills the disk.
+    _clear_old(list_partials(dest))
     out = dest / f"memware-{_now().strftime('%Y%m%d-%H%M%S')}.db"
     watermark = derive.stored_watermark(derive.state_path(src)) or 0
     # Built under a name list_snapshots() does not match, and renamed to ``out`` only once it is
@@ -166,12 +167,12 @@ def list_partials(dest_dir: str | os.PathLike[str]) -> list[Path]:
 
 
 PARTIAL_KEEP_HOURS = 24.0
-"""How long :func:`snapshot` leaves an unfinished one alone. One this old belongs to no running
-backup, on this machine or on another that shares the destination."""
+"""How long :func:`snapshot` and :func:`restore` leave an unfinished file alone. One this old
+belongs to nothing that still runs, on this machine or on another that shares the destination."""
 
 
-def _clear_partials(dest: Path) -> None:
-    for p in list_partials(dest):
+def _clear_old(partials: list[Path]) -> None:
+    for p in partials:
         with contextlib.suppress(OSError):  # gone, or held open: the next backup tries again
             if _now().timestamp() - p.stat().st_mtime > PARTIAL_KEEP_HOURS * 3600:
                 p.unlink()
@@ -373,6 +374,20 @@ _LOGS = ("-wal", "-journal")
 """The suffixes of the files beside a store that hold content. Its ``-shm`` is only an index."""
 
 
+def _temp_beside(path: Path) -> Path:
+    return path.with_name(f".{path.name}.{uuid4().hex}.mw-tmp")
+
+
+def list_restore_partials(store_path: str | os.PathLike[str]) -> list[Path]:
+    """What a killed restore left beside the store: temp files as large as the store, which hold
+    transcript text. ``nuke`` deletes them, ``scan`` reads them and the next :func:`restore` clears
+    old ones."""
+    given = Path(store_path).expanduser()
+    return sorted(
+        {p for s in (given, given.resolve()) for p in s.parent.glob(f".{s.stem}.*.mw-tmp*")}
+    )
+
+
 def _set_aside(store: Path, wanted: Path) -> tuple[Path, bool]:
     """Copy the store to ``wanted``, or to a numbered name beside it if that one is taken. Returns
     the copy and whether SQLite could read the store.
@@ -380,22 +395,26 @@ def _set_aside(store: Path, wanted: Path) -> tuple[Path, bool]:
     ``VACUUM INTO`` reads through the write-ahead log, where committed rows can sit for as long
     as any connection is open; copying the main file alone leaves them out. A store SQLite cannot
     read is copied byte for byte, with its log. The log is saved before SQLite opens the store,
-    since closing the last connection deletes it, and put back afterwards."""
+    since closing the last connection deletes it, and put back afterwards. The vacuum writes to a
+    temp name: SQLite deletes a log it finds beside the empty file it is about to fill."""
     copy, n = wanted, 0
     while not create_private(copy):  # never write over an earlier safety copy
         n += 1
         copy = wanted.with_name(f"{wanted.stem}-{n}.db")
+    tmp = _temp_beside(copy)
     saved = []
     damaged = False
     try:
         for suffix in _LOGS:
             with contextlib.suppress(FileNotFoundError):  # none, or a last client just closed
-                create_private(f"{copy}{suffix}")
+                with Path(f"{store}{suffix}").open("rb"):
+                    create_private(f"{copy}{suffix}")
                 shutil.copyfile(f"{store}{suffix}", f"{copy}{suffix}")
                 saved.append(suffix)
+        create_private(tmp)
         with closing(sqlite3.connect(store, timeout=RESTORE_WAIT_MS / 1000)) as con:
             try:
-                con.execute("VACUUM INTO ?", (str(copy),))
+                con.execute("VACUUM INTO ?", (str(tmp),))
             except sqlite3.DatabaseError as e:
                 if isinstance(e, sqlite3.OperationalError) and e.sqlite_errorcode & 0xFF not in (
                     sqlite3.SQLITE_ERROR,
@@ -404,17 +423,24 @@ def _set_aside(store: Path, wanted: Path) -> tuple[Path, bool]:
                     raise  # locked or out of disk, not damaged: the restore must not go on
                 damaged = True
                 shutil.copyfile(store, copy)
+        if damaged:
+            for suffix in saved:
+                _flush(Path(f"{copy}{suffix}"))
+        else:
+            for suffix in _LOGS:  # their commits are in the copy, and SQLite would replay them
+                Path(f"{copy}{suffix}").unlink(missing_ok=True)
+            os.replace(tmp, copy)
+        _flush(copy)  # to disk before the store is touched
     except BaseException:
         for suffix in saved if damaged else ():
             if not Path(f"{store}{suffix}").exists():
                 os.replace(f"{copy}{suffix}", f"{store}{suffix}")
-        for suffix in ("", *_LOGS):
-            Path(f"{copy}{suffix}").unlink(missing_ok=True)
+        _discard(copy)
         raise
-    for suffix in _LOGS:
-        if not damaged or suffix not in saved:
-            Path(f"{copy}{suffix}").unlink(missing_ok=True)  # its commits are in the copy
-        elif not Path(f"{store}{suffix}").exists():
+    finally:
+        _discard(tmp)
+    for suffix in saved if damaged else ():
+        if not Path(f"{store}{suffix}").exists():
             shutil.copyfile(f"{copy}{suffix}", f"{store}{suffix}")
     return copy, not damaged
 
@@ -446,7 +472,7 @@ def _put_in_place(snap: Path, store: Path) -> None:
     """Make ``snap`` the store where there is none, or one SQLite cannot write into. It is built
     under a temp name first, so a failure leaves whatever was there. The old log goes before the
     rename: SQLite would replay it into the new file."""
-    tmp = store.with_name(f".{store.name}.{uuid4().hex}.mw-tmp")
+    tmp = _temp_beside(store)
     try:
         _write_into(snap, tmp)
         _flush(tmp)
@@ -480,6 +506,7 @@ def restore(snapshot_path: str | os.PathLike[str], store_path: str | os.PathLike
         raise InvalidSnapshot(f"{snap} is not a usable snapshot: {why}")
     store = Path(store_path).expanduser()
     private_dir(store.parent)
+    _clear_old(list_restore_partials(store))
     backup_of_current = store.with_suffix(f".pre-restore-{_now().strftime('%Y%m%d-%H%M%S')}.db")
     # derive keeps its state beside the path it was given, which may be a link
     state = derive.state_path(store)
