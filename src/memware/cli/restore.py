@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 
 from memware.cli._common import AddCommand, _out
@@ -30,7 +31,14 @@ def cmd_restore(a: argparse.Namespace) -> int:
             print(f"no snapshots in {dest}", file=sys.stderr)
             return 2
         snap = str(snaps[0])
-    prev = bk.restore(snap, a.db)
+    try:
+        prev = bk.restore(snap, a.db)
+    except bk.InvalidSnapshot as e:
+        print(f"{e}; nothing changed. Pick another with --from FILE", file=sys.stderr)
+        return 2
+    except sqlite3.OperationalError as e:  # a client holds the store, or the disk is full
+        print(f"restore failed, the store is as it was: {e}", file=sys.stderr)
+        return 2
     with Store(a.db) as s:
         stats = s.stats()
     _out({"restored_from": snap, "previous_store_saved_to": str(prev), **stats}, a.json)

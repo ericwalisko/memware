@@ -7,6 +7,19 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- **A failed snapshot is no longer published as a backup.** `backup` writes to a temp file, checks
+  it, then renames it to `memware-<stamp>.db`; a failure removes the temp file. `restore` refuses
+  an empty or broken file and leaves the store as it was. An empty `memware-*.db` an older version
+  left is no longer a snapshot: `backup --if-stale` does not count it as fresh, `restore` does not
+  pick it, and retention does not keep it in place of a good one. `nuke` and `scan --backups` also
+  cover the temp file a killed process leaves, and a backup clears one that is a day old.
+- **`restore` no longer leaves recent commits out of its safety copy.** It copied the main
+  database file and then deleted the write-ahead log, so rows committed but not yet checkpointed
+  were lost. The copy is now made by SQLite, through the log.
+- `restore` writes the snapshot into the store through SQLite instead of copying over the file, so
+  a client that has the store open is not left on a deleted log. It gives up on a store that stays
+  locked for 60 seconds, no longer overwrites a safety copy made in the same second, and replaces a
+  store too damaged to read only once the new one is complete.
 - **A failed model call no longer counts as a successful `memware derive` run.** A network
   error, HTTP 500 or unusable reply was retried once and then treated as an empty answer: the
   run exited 0 and the watermark moved past excerpts that were never read. Such a run now
@@ -972,7 +985,6 @@ All notable changes to this project are documented here. The format follows
   inside those sessions still surface. Deterministic, model-free; opt out with
   `collapse_duplicates=False`.
 
-
 ## [0.2.3] - 2026-09-03
 
 ### Fixed
@@ -981,7 +993,6 @@ All notable changes to this project are documented here. The format follows
   daily-backup loop only ever kept a 0- and 1-day-old and never built a 3/7/14-day-old. Retention
   keeps the newest plus the oldest per age band, always has a fresh ~1-day-old, drifts within
   older tiers, prunes past the largest tier, and stays bounded (~5). Verified with a 30-day loop.
-
 
 ## [0.2.1] - 2026-09-03
 
@@ -997,7 +1008,6 @@ All notable changes to this project are documented here. The format follows
   (deletes store + config + all snapshots, guarded by a typed confirmation phrase).
 - Safety: a schema migration snapshots the store first when a backup dest is set, and `backfill`
   warns if a backup holds more turns than the store (the wipe-and-re-backfill trap).
-
 
 ## [0.1.3] - 2026-09-03
 

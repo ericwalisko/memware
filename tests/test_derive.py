@@ -413,6 +413,45 @@ def test_a_failed_re_derive_never_moves_the_watermark_back(db, tmp_path, monkeyp
     assert saved["watermark"] == 4 and saved["runs"] == 1
 
 
+def test_an_excerpt_that_always_fails_holds_the_watermark_until_since_passes_it(
+    db, tmp_path, monkeypatch, capsys
+):
+    """It is reported on every run and never skipped in silence; ``--since`` is the way past."""
+    state = tmp_path / "state.json"
+    failing(monkeypatch, [[KEEP_ENGINE]], fail_on="deepseek", chunk=1)
+    assert _derive(db, state, "--apply") == md.EXIT_FAIL
+    for _ in range(2):
+        prov = failing(monkeypatch, [], fail_on="deepseek", chunk=1)
+        assert _derive(db, state, "--apply") == md.EXIT_FAIL
+        assert prov.usage.calls == 0  # nothing already read is paid for again
+        assert json.loads(state.read_text())["watermark"] == 2
+        assert "a model call failed twice" in capsys.readouterr().err
+    assert beliefs(db) == ["0.11.0"]
+    stub(monkeypatch, [], chunk=1)
+    assert _derive(db, state, "--apply", "--since", "3") == 0
+    saved = json.loads(state.read_text())
+    assert saved["watermark"] == 4 and "last_failure" not in saved
+
+
+def test_a_crash_between_the_beliefs_and_the_watermark_is_retried_without_doubles(
+    db, tmp_path, monkeypatch
+):
+    state = tmp_path / "state.json"
+    failing(monkeypatch, [[KEEP_ENGINE]], fail_on="deepseek", chunk=1)
+
+    def full(path, data):
+        raise OSError("No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(md, "save_state", full)
+        assert _derive(db, state, "--apply") == md.EXIT_FAIL
+    assert beliefs(db) == ["0.11.0"] and not state.exists()
+    stub(monkeypatch, [[KEEP_ENGINE], [KEEP_PROXY]], chunk=1)
+    assert _derive(db, state, "--apply") == 0
+    assert beliefs(db) == ["0.11.0", "127.0.0.1:3119"]
+    assert json.loads(state.read_text())["watermark"] == 4
+
+
 def test_a_dry_run_with_a_failed_chunk_exits_1_and_writes_nothing(db, tmp_path, monkeypatch):
     failing(monkeypatch, [[KEEP_ENGINE]], fail_on="deepseek", chunk=1)
     state = tmp_path / "state.json"
