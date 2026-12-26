@@ -269,6 +269,33 @@ def test_backups_reads_mirrored_transcripts_snapshots_and_restore_copies(tmp_pat
     assert VALUE not in out and CONTEXT not in out
 
 
+def test_backups_reads_what_a_killed_snapshot_left(tmp_path, capsys):
+    _, db = _setup(tmp_path)
+    dest = tmp_path / "dropbox"
+    left = dest / ".memware-20260101-000000.db.ab12.mw-tmp"
+    bk.snapshot(db, dest).rename(left)
+
+    code, r = _json(capsys, db, VALUE, "--dest", str(dest))
+    assert code == 1
+    assert [(Path(c["path"]).name, c["found"]) for c in r["snapshots"]] == [(left.name, True)]
+
+
+def test_backups_counts_the_value_in_a_half_written_leftover(tmp_path, capsys):
+    """What a killed snapshot really leaves is not a whole database: the value is still counted."""
+    _, db = _setup(tmp_path)
+    dest = tmp_path / "dropbox"
+    dest.mkdir()
+    stem = ".memware-20260101-000000.db.ab12.mw-tmp"
+    (dest / stem).write_bytes(b"SQLite format 3\0" + f"{CONTEXT} {VALUE}".encode())
+    (dest / f"{stem}-journal").write_bytes(VALUE.encode())
+    (dest / ".memware-20260102-000000.db.cd34.mw-tmp").touch()
+
+    code, r = _json(capsys, db, VALUE, "--dest", str(dest))
+    assert code == 1
+    found = {Path(c["path"]).name: c["found"] for c in r["snapshots"]}
+    assert found[stem] and found[f"{stem}-journal"] and len(found) == 3
+
+
 def test_backups_needs_a_destination(tmp_path, capsys):
     _, db = _setup(tmp_path)
     code, out, err = _scan(capsys, db, VALUE, "--backups")

@@ -59,8 +59,8 @@ memware used to set no file modes, so what it wrote took the process umask. Now:
   files the database's mode.
 - **Directories memware creates.** 0700, including missing parents: the memware home, a new
   store directory, a new backup destination, and the transcript mirror's directories.
-- **Snapshots.** Written into a file pre-created at 0600. `VACUUM INTO` fills an empty file and
-  keeps its mode.
+- **Snapshots.** Written into a temp file pre-created at 0600, then renamed to
+  `memware-<stamp>.db` once complete. `VACUUM INTO` fills an empty file and keeps its mode.
 - **Restored store and its pre-restore copy.** 0600.
 - **Transcript mirror copies, `config.json` and the review outbox.** 0600.
 
