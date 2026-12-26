@@ -161,6 +161,84 @@ def test_a_safety_copy_that_fails_stops_the_restore_and_leaves_no_half_copy(
     assert not list(tmp_path.glob("*.pre-restore-*"))
 
 
+def _one_damaged_page(tmp_path):
+    """A store with one unreadable page of turns, a snapshot from before, and a client that holds it
+    open with a committed row only in the log."""
+    db = tmp_path / "m.db"
+    with Store(db) as s:
+        for n in range(200):
+            _add_turn(s.conn, n, f"row {n:04} " + "x" * 200)
+    snap = bk.snapshot(db, tmp_path / "backups")
+    raw = bytearray(db.read_bytes())
+    page = raw.index(b"row 0100 ") // 4096 * 4096
+    raw[page : page + 4096] = b"\xff" * 4096
+    db.write_bytes(raw)
+    client = sqlite3.connect(db, isolation_level=None)
+    client.execute("PRAGMA wal_autocheckpoint=0")
+    _add_turn(client, 1000, MARKER)
+    return db, snap, client
+
+
+def _last(db):
+    with closing(sqlite3.connect(db)) as c:
+        return c.execute("SELECT text FROM turn WHERE id=201").fetchone()
+
+
+@pytest.mark.parametrize("client_open", [True, False], ids=["client", "no-client"])
+def test_a_partly_damaged_store_keeps_the_commits_in_its_log(tmp_path, client_open):
+    db, snap, client = _one_damaged_page(tmp_path)
+    if not client_open:  # as a killed client leaves it: the log is there and nothing has it open
+        dead = tmp_path / "dead" / "m.db"
+        dead.parent.mkdir()
+        for suffix in ("", "-wal"):
+            dead.with_name(f"m.db{suffix}").write_bytes(Path(f"{db}{suffix}").read_bytes())
+        client.close()
+        db = dead
+
+    safety = bk.restore(snap, db)
+
+    client.close()
+    assert _last(safety) == (MARKER,)
+    assert len(_texts(db)) == 200
+
+
+def test_a_full_disk_while_copying_a_partly_damaged_store_is_what_gets_reported(
+    tmp_path, monkeypatch, capsys
+):
+    db, snap, client = _one_damaged_page(tmp_path)
+    dead = tmp_path / "dead" / "m.db"
+    dead.parent.mkdir()
+    for suffix in ("", "-wal"):
+        dead.with_name(f"m.db{suffix}").write_bytes(Path(f"{db}{suffix}").read_bytes())
+    client.close()
+    copy = bk.shutil.copyfile
+
+    def full(src, dst):
+        if Path(src).name == "m.db":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return copy(src, dst)
+
+    monkeypatch.setattr(bk.shutil, "copyfile", full)
+    assert main(["--db", str(dead), "restore", "--from", str(snap)]) == 2
+    assert "No space left" in capsys.readouterr().err
+    assert not [p for p in dead.parent.iterdir() if "pre-restore" in p.name]
+    assert _last(dead) == (MARKER,)
+
+
+def test_what_a_killed_restore_left_is_cleared_after_a_day_and_by_nuke(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEMWARE_HOME", str(tmp_path / "home"))
+    db, snap = _store_and_snapshot(tmp_path)
+    old = tmp_path / ".m.db.ab12.mw-tmp"
+    recent = tmp_path / ".m.pre-restore-20260101-000000.db.cd34.mw-tmp"
+    for f in (old, recent):
+        f.write_bytes(b"transcript text")
+    os.utime(old, (0, 0))
+    bk.restore(snap, db)
+    assert not old.exists() and recent.exists()
+    assert main(["--db", str(db), "nuke", "--confirm", "DELETE ALL MEMWARE DATA"]) == 0
+    assert not recent.exists()
+
+
 def test_a_locked_store_makes_the_restore_command_exit_2(tmp_path, monkeypatch, capsys):
     db, snap = _store_and_snapshot(tmp_path)
     monkeypatch.setattr(bk, "RESTORE_WAIT_MS", 300)
