@@ -47,6 +47,7 @@ def test_the_safety_copy_holds_commits_that_are_only_in_the_wal(tmp_path):
         safety = bk.restore(snap, db)
 
         assert _texts(safety) == ["in the snapshot", MARKER]
+        assert not Path(f"{safety}-wal").exists()  # SQLite would read it into the copy
         # the client that stayed open reads the restored store, not the one it had
         assert [r[0] for r in client.execute("SELECT text FROM turn")] == ["in the snapshot"]
     assert _texts(db) == ["in the snapshot"]
@@ -135,19 +136,24 @@ def test_a_failure_while_replacing_a_damaged_store_leaves_its_files(tmp_path, mo
     assert not list(tmp_path.glob("*.mw-tmp*"))
 
 
-def test_a_safety_copy_that_fails_stops_the_restore_and_leaves_no_half_copy(tmp_path, monkeypatch):
+@pytest.mark.parametrize("full_at", ["m.db", "m.db-wal"])
+def test_a_safety_copy_that_fails_stops_the_restore_and_leaves_no_half_copy(
+    tmp_path, monkeypatch, full_at
+):
+    """SQLite deletes the log of a store it cannot read when it closes it, so with no safety copy
+    made the log has to be put back."""
     db, snap = _store_and_snapshot(tmp_path)
     damaged = b"not a database " * 100
     db.write_bytes(damaged)
     Path(f"{db}-wal").write_bytes(b"old log")
     copy = bk.shutil.copyfile
 
-    def full_at_the_log(src, dst):
-        if str(src).endswith("-wal"):
+    def full(src, dst):
+        if Path(src).name == full_at:
             raise OSError(errno.ENOSPC, "No space left on device")
         return copy(src, dst)
 
-    monkeypatch.setattr(bk.shutil, "copyfile", full_at_the_log)
+    monkeypatch.setattr(bk.shutil, "copyfile", full)
     with pytest.raises(OSError, match="No space"):
         bk.restore(snap, db)
 
