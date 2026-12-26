@@ -39,6 +39,9 @@ def cmd_restore(a: argparse.Namespace) -> int:
     except sqlite3.OperationalError as e:  # a client holds the store, or the disk is full
         print(f"restore failed, the store is as it was: {e}", file=sys.stderr)
         return 2
+    except OSError as e:  # a full disk, or a file another program holds
+        print(f"restore failed: {e}", file=sys.stderr)
+        return 2
     with Store(a.db) as s:
         stats = s.stats()
     _out({"restored_from": snap, "previous_store_saved_to": str(prev), **stats}, a.json)

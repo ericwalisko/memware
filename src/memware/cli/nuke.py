@@ -37,8 +37,9 @@ def cmd_nuke(a: argparse.Namespace) -> int:
     ):
         targets.append(home / name)
     targets.append(config_path())
+    targets.extend(bk.list_restore_partials(a.db))  # a restore that was killed mid-write
     if dest:
-        targets.extend(bk.list_partials(dest))  # a snapshot that was killed mid-write
+        targets.extend(bk.list_partials(dest))  # and a snapshot
     labels = home / "labels"  # prompts labeled relevant or not, to calibrate injection
     print("This permanently deletes:")
     print(f"  store:      {a.db} (+ wal/shm)")

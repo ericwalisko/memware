@@ -280,6 +280,15 @@ def test_backups_reads_what_a_killed_snapshot_left(tmp_path, capsys):
     assert [(Path(c["path"]).name, c["found"]) for c in r["snapshots"]] == [(left.name, True)]
 
 
+def test_a_scan_reads_what_a_killed_restore_left_beside_the_store(tmp_path, capsys):
+    _, db = _setup(tmp_path)
+    left = Path(db).with_name(f".{Path(db).name}.ab12.mw-tmp")
+    left.write_bytes(b"SQLite format 3\0" + VALUE.encode())
+    code, r = _json(capsys, db, VALUE)
+    assert code == 1
+    assert [(Path(c["path"]).name, c["found"]) for c in r["store_copies"]] == [(left.name, True)]
+
+
 def test_backups_counts_the_value_in_a_half_written_leftover(tmp_path, capsys):
     """What a killed snapshot really leaves is not a whole database: the value is still counted."""
     _, db = _setup(tmp_path)
