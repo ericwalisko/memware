@@ -9,9 +9,10 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 - **A failed snapshot is no longer published as a backup.** `backup` writes to a temp file, checks
   it, then renames it to `memware-<stamp>.db`; a failure removes the temp file. `restore` refuses
-  an empty or broken file and leaves the store as it was, and `backup --if-stale` no longer counts
-  an empty leftover as a fresh backup. `nuke` and `scan --backups` also cover the temp file a
-  killed process leaves.
+  an empty or broken file and leaves the store as it was. An empty `memware-*.db` an older version
+  left is no longer a snapshot: `backup --if-stale` does not count it as fresh, `restore` does not
+  pick it, and retention does not keep it in place of a good one. `nuke` and `scan --backups` also
+  cover the temp file a killed process leaves, and a backup clears one that is a day old.
 
 ## [0.12.0] - 2026-12-22
 

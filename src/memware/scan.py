@@ -226,7 +226,7 @@ def scan(
         if n:
             report.mirrored.append(TranscriptHit(str(path), n, None))
     # memware-*.db snapshots, any other store copy, and what a killed snapshot left behind
-    for snap in sorted([*dest.glob("*.db"), *list_partials(dest)]):
+    for snap in sorted({*dest.glob("*.db"), *list_partials(dest)}):
         try:
             report.snapshots.append(check_file(snap, value, tokens))
         except OSError as e:

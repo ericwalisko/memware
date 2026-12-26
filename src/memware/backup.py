@@ -8,6 +8,8 @@ captured atomically even while the store is in WAL mode and being written.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import os
 import re
 import shutil
@@ -55,6 +57,19 @@ def _unusable(path: Path) -> str | None:
     return None if verdict == "ok" else verdict
 
 
+def _flush(path: Path) -> None:
+    """Force ``path`` to the disk. ``VACUUM INTO`` does not, so a power loss just after the rename
+    could leave the snapshot's name on a file whose content never arrived."""
+    fd = os.open(path, os.O_RDWR)  # Windows flushes only a handle it could write through
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        if e.errno not in (errno.EINVAL, errno.ENOTSUP):  # a filesystem that has no fsync
+            raise
+    finally:
+        os.close(fd)
+
+
 def snapshot(store_path: str | os.PathLike[str], dest_dir: str | os.PathLike[str]) -> Path:
     """Write a consistent snapshot of the store into ``dest_dir``; return its path."""
     src = Path(store_path).expanduser()
@@ -76,6 +91,7 @@ def snapshot(store_path: str | os.PathLike[str], dest_dir: str | os.PathLike[str
         if why:
             raise InvalidSnapshot(f"snapshot of {src} is not usable: {why}")
         tighten(tmp)
+        _flush(tmp)
         os.replace(tmp, out)
     finally:
         for suffix in ("", "-journal", "-wal", "-shm"):
@@ -84,18 +100,36 @@ def snapshot(store_path: str | os.PathLike[str], dest_dir: str | os.PathLike[str
 
 
 def list_snapshots(dest_dir: str | os.PathLike[str]) -> list[Path]:
-    """Snapshots in ``dest_dir``, newest first (by the timestamp in the filename)."""
+    """Snapshots in ``dest_dir``, newest first (by the timestamp in the filename). An empty file
+    under a snapshot's name is not one: see :func:`list_partials`."""
     dest = Path(dest_dir).expanduser()
     if not dest.exists():
         return []
-    snaps = [p for p in dest.glob(SNAPSHOT_GLOB) if _SNAPSHOT_RE.search(p.name)]
+    snaps = [p for p in dest.glob(SNAPSHOT_GLOB) if _SNAPSHOT_RE.search(p.name) and _size(p)]
     return sorted(snaps, key=lambda p: p.name, reverse=True)
 
 
+def _size(p: Path) -> int:
+    """Bytes in ``p``; 0 when it is gone, as when another process just pruned it."""
+    try:
+        return p.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
 def list_partials(dest_dir: str | os.PathLike[str]) -> list[Path]:
-    """What is left of snapshots that never finished. A killed process runs no cleanup, and these
-    can hold transcript text, so ``nuke`` deletes them and ``scan`` reads them."""
-    return sorted(Path(dest_dir).expanduser().glob(".memware-*.mw-tmp*"))
+    """What is left of snapshots that never finished: the temp files of a killed process, which runs
+    no cleanup, and the empty ``memware-*.db`` an older memware left when it failed. The temp files
+    can hold transcript text, so ``nuke`` deletes them, ``scan`` reads them and
+    :func:`apply_retention` clears old ones."""
+    dest = Path(dest_dir).expanduser()
+    empty = [p for p in dest.glob(SNAPSHOT_GLOB) if _SNAPSHOT_RE.search(p.name) and not _size(p)]
+    return sorted([*dest.glob(".memware-*.mw-tmp*"), *empty])
+
+
+PARTIAL_KEEP_HOURS = 24.0
+"""How long :func:`apply_retention` leaves an unfinished snapshot alone. One this old belongs to no
+running backup, on this machine or on another that shares the destination."""
 
 
 def _stamp(p: Path) -> datetime:
@@ -106,8 +140,7 @@ def _stamp(p: Path) -> datetime:
 
 def newest_age_hours(dest_dir: str | os.PathLike[str]) -> float | None:
     """Hours since the newest snapshot in ``dest_dir``, or None if there are none."""
-    # An older memware could leave an empty file under a snapshot's name: it is not a backup.
-    snaps = [p for p in list_snapshots(dest_dir) if p.stat().st_size]
+    snaps = list_snapshots(dest_dir)
     if not snaps:
         return None
     return (_now().timestamp() - _stamp(snaps[0]).timestamp()) / 3600.0
@@ -127,11 +160,18 @@ def apply_retention(dest_dir: str | os.PathLike[str], keep_days: list[int]) -> l
     pass it crosses into the next band and stays kept, i.e. the same file serves as the ~1-,
     then ~3-, ~7-, ~14-day-old. Everything else, and anything older than the largest tier,
     is pruned. Result: always a ~1-day-old, roughly one per tier (they drift; that's fine),
-    and a bounded pile of ~len(keep_days)+1. Returns the deleted paths."""
+    and a bounded pile of ~len(keep_days)+1. Unfinished snapshots (:func:`list_partials`) go once
+    they are :data:`PARTIAL_KEEP_HOURS` old. Returns the deleted paths."""
+    now = _now()
+    deleted = []
+    for p in list_partials(dest_dir):
+        with contextlib.suppress(OSError):  # gone, or held open: the next backup tries again
+            if now.timestamp() - p.stat().st_mtime > PARTIAL_KEEP_HOURS * 3600:
+                p.unlink()
+                deleted.append(p)
     snaps = list_snapshots(dest_dir)  # newest first
     if not snaps:
-        return []
-    now = _now()
+        return deleted
     days = sorted(set(int(d) for d in keep_days))
     keep: set[Path] = {snaps[0]}  # always the freshest
     edges = [0.0, *[float(d) for d in days]]
@@ -139,7 +179,6 @@ def apply_retention(dest_dir: str | os.PathLike[str], keep_days: list[int]) -> l
         band = [p for p in snaps if lo < _age_days(p, now) <= hi]
         if band:
             keep.add(band[-1])  # oldest in the band (snaps are newest-first) -> promotes forward
-    deleted = []
     for p in snaps:
         if p not in keep:  # includes anything older than the largest tier
             p.unlink(missing_ok=True)
