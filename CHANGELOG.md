@@ -27,7 +27,8 @@ All notable changes to this project are documented here. The format follows
   an empty or broken file and leaves the store as it was. An empty `memware-*.db` an older version
   left is no longer a snapshot: `backup --if-stale` does not count it as fresh, `restore` does not
   pick it, and retention does not keep it in place of a good one. `nuke` and `scan --backups` also
-  cover the temp file a killed process leaves, and a backup clears one that is a day old.
+  cover the temp file a killed process leaves, and the next backup clears one that is a day old. Damage in a search index alone does not
+  stop a backup: the index is rebuilt in the copy.
 - **`restore` no longer leaves recent commits out of its safety copy.** It copied the main
   database file and then deleted the write-ahead log, so rows committed but not yet checkpointed
   were lost. The copy is now made by SQLite, through the log.

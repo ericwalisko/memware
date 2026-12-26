@@ -89,6 +89,23 @@ def test_a_cited_id_is_not_reissued_even_when_no_turn_is_left(tmp_path: Path):
         assert _add(s, 1, "first") == 10
 
 
+def test_an_older_memware_opening_an_upgraded_store_still_reuses_no_id(tmp_path: Path):
+    """Two installs can share a store. The older one finds its tables there and changes none."""
+    db = tmp_path / "s.db"
+    with Store(db) as s:
+        last = [_add(s, n, f"turn {n}") for n in (1, 2)][-1]
+    old = sqlite3.connect(db, isolation_level=None)
+    old.executescript(SCHEMA.replace(" AUTOINCREMENT", ""))
+    old.execute("DELETE FROM turn WHERE id=?", (last,))
+    new = old.execute(
+        "INSERT INTO turn(session,seq,role,text,source,harness) VALUES ('s',3,'user','x','f','x')"
+    ).lastrowid
+    old.close()
+    assert new == last + 1
+    with Store(db) as s:
+        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
 def test_a_failed_upgrade_leaves_version_3_and_the_next_open_finishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
