@@ -196,11 +196,17 @@ environment, as for the model). The levels are `low`, `medium`, `high`, `xhigh` 
   keeps a fact. A configured number stays: "5" for a retry limit is a setting.
 - Derived beliefs carry reliability 0.5, below anything a human stated, so when one
   contradicts an existing belief it lands in `memware review`, never on top of yours.
-- Exit codes: `0` done or nothing new; `2` not configured (no `claude` on PATH, or the
-  openai settings missing); `4` the provider is unavailable right now (rejected key,
+- Exit codes: `0` done or nothing new; `1` a model call failed twice (network, server
+  error, unusable reply) or something unexpected broke; `2` not configured (no `claude` on
+  PATH, or the openai settings missing); `4` the provider is unavailable right now (rejected key,
   usage limit) — nothing was written and the watermark did not move, so the next run
   picks up where this one stopped. The state file records when it failed
   (`last_failure`, `last_error`), and a run with `--if-stale` skips for an hour after it.
+- A call that fails twice (`1`) stops the run. With `--apply`, what was read before it is
+  written and the watermark stops just before the first unread turn, so the next run retries
+  from there. An excerpt the model can never answer holds the watermark at that point:
+  `memware stats` shows the failure, `--chunk 1 --verbose` shows the error, and
+  `--since <turn id>` moves past it.
 - The `claude -p` the default provider spawns loads your plugins, memware's among them. It
   runs with `MEMWARE_HOOKS_OFF=1` and `MEMWARE_NO_CAPTURE=1`, so memware's hooks in it
   start no derive, sync or backup of their own, inject nothing into the extraction prompt
