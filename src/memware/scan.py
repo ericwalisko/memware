@@ -19,6 +19,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from memware.backup import list_partials
 from memware.ingest import (
     capture_exclude_patterns,
     default_skip_markers,
@@ -224,7 +225,8 @@ def scan(
         report.mirrored_read += 1
         if n:
             report.mirrored.append(TranscriptHit(str(path), n, None))
-    for snap in sorted(dest.glob("*.db")):  # memware-*.db snapshots, and any other store copy
+    # memware-*.db snapshots, any other store copy, and what a killed snapshot left behind
+    for snap in sorted({*dest.glob("*.db"), *list_partials(dest)}):
         try:
             report.snapshots.append(check_file(snap, value, tokens))
         except OSError as e:

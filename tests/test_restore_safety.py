@@ -2,6 +2,7 @@
 committed row, including those still only in the write-ahead log, and a restore that cannot finish
 leaves the store as it was."""
 
+import errno
 import os
 import sqlite3
 from contextlib import closing
@@ -56,7 +57,7 @@ def test_a_snapshot_that_is_not_a_database_leaves_the_store_alone(tmp_path, cont
     db, _ = _store_and_snapshot(tmp_path)
     bad = tmp_path / "memware-20260101-000000.db"
     bad.write_bytes(content)
-    with pytest.raises(ValueError, match="nothing was changed"):
+    with pytest.raises(ValueError, match="not a usable snapshot"):
         bk.restore(bad, db)
     assert _texts(db) == ["in the snapshot"]
     assert not list(tmp_path.glob("*.pre-restore-*"))
@@ -104,6 +105,67 @@ def test_a_damaged_store_behind_a_link_keeps_its_log_and_the_link(tmp_path):
     assert _texts(db) == ["in the snapshot"]
 
 
+@pytest.mark.parametrize("keep", [0.5, 0.05], ids=["half", "stub"])
+def test_a_store_cut_short_is_set_aside_and_replaced(tmp_path, keep):
+    db, snap = _store_and_snapshot(tmp_path)
+    whole = db.read_bytes()
+    cut = whole[: int(len(whole) * keep)]
+    db.write_bytes(cut)
+
+    safety = bk.restore(snap, db)
+
+    assert safety.read_bytes() == cut
+    assert _texts(db) == ["in the snapshot"]
+
+
+def test_a_failure_while_replacing_a_damaged_store_leaves_its_files(tmp_path, monkeypatch):
+    db, snap = _store_and_snapshot(tmp_path)
+    damaged = b"not a database " * 100
+    db.write_bytes(damaged)
+    Path(f"{db}-wal").write_bytes(b"old log")
+
+    def full(fd):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "fsync", full)
+    with pytest.raises(OSError, match="No space"):
+        bk.restore(snap, db)
+
+    assert db.read_bytes() == damaged and Path(f"{db}-wal").read_bytes() == b"old log"
+    assert not list(tmp_path.glob("*.mw-tmp*"))
+
+
+def test_a_safety_copy_that_fails_stops_the_restore_and_leaves_no_half_copy(tmp_path, monkeypatch):
+    db, snap = _store_and_snapshot(tmp_path)
+    damaged = b"not a database " * 100
+    db.write_bytes(damaged)
+    Path(f"{db}-wal").write_bytes(b"old log")
+    copy = bk.shutil.copyfile
+
+    def full_at_the_log(src, dst):
+        if str(src).endswith("-wal"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return copy(src, dst)
+
+    monkeypatch.setattr(bk.shutil, "copyfile", full_at_the_log)
+    with pytest.raises(OSError, match="No space"):
+        bk.restore(snap, db)
+
+    assert db.read_bytes() == damaged and Path(f"{db}-wal").read_bytes() == b"old log"
+    assert not list(tmp_path.glob("*.pre-restore-*"))
+
+
+def test_a_locked_store_makes_the_restore_command_exit_2(tmp_path, monkeypatch, capsys):
+    db, snap = _store_and_snapshot(tmp_path)
+    monkeypatch.setattr(bk, "RESTORE_WAIT_MS", 300)
+    with closing(sqlite3.connect(db, isolation_level=None)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert main(["--db", str(db), "restore", "--from", str(snap)]) == 2
+        writer.execute("ROLLBACK")
+    assert "the store is as it was" in capsys.readouterr().err
+    assert _texts(db) == ["in the snapshot"]
+
+
 def test_a_log_left_by_a_deleted_store_does_not_reach_the_restored_one(tmp_path):
     db, snap = _store_and_snapshot(tmp_path)
     wal = Path(f"{db}-wal")
@@ -139,7 +201,7 @@ def test_the_restore_command_reports_a_bad_snapshot_and_exits_2(tmp_path, capsys
     bad = tmp_path / "memware-20260101-000000.db"
     bad.write_bytes(b"")
     assert main(["--db", str(db), "restore", "--from", str(bad)]) == 2
-    assert "restore failed" in capsys.readouterr().err
+    assert "nothing changed" in capsys.readouterr().err
 
 
 def test_a_snapshot_with_another_page_size_still_restores(tmp_path):
