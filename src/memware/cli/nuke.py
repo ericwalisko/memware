@@ -19,6 +19,7 @@ def cmd_nuke(a: argparse.Namespace) -> int:
     by accident."""
     from memware import backup as bk
     from memware.config import config_path, get_dotted, load_config, memware_home
+    from memware.derive import state_path
 
     dest = get_dotted(load_config(), "backup.dest")
     snaps = bk.list_snapshots(dest) if dest else []
@@ -37,6 +38,9 @@ def cmd_nuke(a: argparse.Namespace) -> int:
     ):
         targets.append(home / name)
     targets.append(config_path())
+    targets.extend(state_path(db) for db in (a.db, *snaps))  # the derive watermark beside each
+    if dest:
+        targets.extend(bk.list_partials(dest))  # a snapshot that was killed mid-write
     labels = home / "labels"  # prompts labeled relevant or not, to calibrate injection
     print("This permanently deletes:")
     print(f"  store:      {a.db} (+ wal/shm)")

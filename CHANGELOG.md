@@ -20,7 +20,21 @@ All notable changes to this project are documented here. The format follows
   stats` counts it) instead of resolving to whatever took the id.
 - **`restore` takes the derive watermark back with the store.** Each snapshot now has a
   `.derive.json` beside it. For a snapshot without one, `derive` reads again from the highest turn
-  its beliefs cite. A `--state` file of your own is not touched.
+  its beliefs cite. `restore` refuses while a derive runs. A `--state` file of your own is not
+  touched.
+- **A failed snapshot is no longer published as a backup.** `backup` writes to a temp file, checks
+  it, then renames it to `memware-<stamp>.db`; a failure removes the temp file. `restore` refuses
+  an empty or broken file and leaves the store as it was. An empty `memware-*.db` an older version
+  left is no longer a snapshot: `backup --if-stale` does not count it as fresh, `restore` does not
+  pick it, and retention does not keep it in place of a good one. `nuke` and `scan --backups` also
+  cover the temp file a killed process leaves, and a backup clears one that is a day old.
+- **`restore` no longer leaves recent commits out of its safety copy.** It copied the main
+  database file and then deleted the write-ahead log, so rows committed but not yet checkpointed
+  were lost. The copy is now made by SQLite, through the log.
+- `restore` writes the snapshot into the store through SQLite instead of copying over the file, so
+  a client that has the store open is not left on a deleted log. It gives up on a store that stays
+  locked for 60 seconds, no longer overwrites a safety copy made in the same second, and replaces a
+  store too damaged to read only once the new one is complete.
 
 ## [0.12.0] - 2026-12-22
 

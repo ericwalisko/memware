@@ -1,5 +1,10 @@
+import errno
 import json
 import os
+import sqlite3
+from datetime import timedelta
+
+import pytest
 
 from memware import backup as bk
 from memware.cli import main
@@ -167,7 +172,6 @@ def test_mirror_never_opens_the_target_for_writing(tmp_path, monkeypatch):
     failed with EDEADLK on five nightly runs in a row (2026-09-04 → 09-08). So the mirror
     writes beside the target and renames over it; the target itself is never opened."""
     import builtins
-    import errno
     from pathlib import Path
 
     src = tmp_path / "projects" / "p"
@@ -195,7 +199,6 @@ def test_mirror_never_opens_the_target_for_writing(tmp_path, monkeypatch):
 def test_mirror_skips_an_unwritable_target_and_keeps_going(tmp_path, monkeypatch):
     """One file that cannot be written is reported, not raised: it used to take the whole
     run — and `backup`'s exit code, and the cron reading it — down with it."""
-    import errno
     from pathlib import Path
 
     src = tmp_path / "projects"
@@ -222,7 +225,6 @@ def test_mirror_skips_an_unwritable_target_and_keeps_going(tmp_path, monkeypatch
 
 def test_backup_cli_reports_skipped_transcripts_and_still_exits_zero(tmp_path, capsys, monkeypatch):
     """The snapshot is the thing that must not be lost; a mirror skip is retried tomorrow."""
-    import errno
     from pathlib import Path
 
     monkeypatch.setenv("MEMWARE_HOME", str(tmp_path / "home"))
@@ -251,3 +253,156 @@ def test_backup_cli_reports_skipped_transcripts_and_still_exits_zero(tmp_path, c
     assert out["snapshot"].endswith(".db")
     assert (out["transcripts_mirrored"], out["transcripts_skipped"]) == (0, 1)
     assert "transcript not mirrored" in cap.err and f"errno {errno.EDEADLK}" in cap.err
+
+
+# ---- a failed snapshot is never published ----------------------------------------------------
+
+
+def _assert_nothing_published(dest):
+    assert bk.list_snapshots(dest) == []
+    assert bk.newest_age_hours(dest) is None
+    assert list(dest.iterdir()) == []  # no temp file left either
+
+
+def test_snapshot_whose_vacuum_fails_publishes_nothing(tmp_path):
+    db = tmp_path / "m.db"
+    db.write_bytes(b"this is not a sqlite database " * 100)  # VACUUM INTO fails for real
+    dest = tmp_path / "backups"
+    with pytest.raises(sqlite3.DatabaseError):
+        bk.snapshot(db, dest)
+    _assert_nothing_published(dest)
+
+
+def test_snapshot_whose_connect_fails_publishes_nothing(tmp_path, monkeypatch):
+    db = _seed(tmp_path / "m.db")
+    dest = tmp_path / "backups"
+
+    def refuse(*a, **k):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(sqlite3, "connect", refuse)
+    with pytest.raises(sqlite3.OperationalError):
+        bk.snapshot(db, dest)
+    _assert_nothing_published(dest)
+
+
+def test_snapshot_that_holds_no_tables_is_not_published(tmp_path):
+    db = tmp_path / "m.db"
+    db.touch()  # a store that was created and never written
+    dest = tmp_path / "backups"
+    with pytest.raises(ValueError):
+        bk.snapshot(db, dest)
+    _assert_nothing_published(dest)
+
+
+@pytest.mark.parametrize("content", [b"", b"half a snapshot " * 100], ids=["empty", "garbage"])
+def test_restore_refuses_a_broken_snapshot_and_leaves_the_store_alone(tmp_path, capsys, content):
+    """Older versions could leave these under a valid name in a real destination."""
+    db = _seed(tmp_path / "m.db", 4)
+    dest = tmp_path / "bk"
+    dest.mkdir()
+    bad = dest / "memware-20260101-000000.db"
+    bad.write_bytes(content)
+
+    assert main(["--db", str(db), "restore", "--from", str(bad)]) == 2
+    assert "not a usable snapshot" in capsys.readouterr().err
+    with Store(db) as s:
+        assert s.stats()["turns"] == 4
+    assert not list(tmp_path.glob("*.pre-restore-*"))  # refused before anything was touched
+
+
+def test_an_empty_leftover_snapshot_does_not_count_as_fresh(tmp_path):
+    dest = tmp_path / "bk"
+    dest.mkdir()
+    stamp = bk._now().strftime("%Y%m%d-%H%M%S")
+    (dest / f"memware-{stamp}.db").touch()
+    assert bk.newest_age_hours(dest) is None
+
+
+def _dated(dest, days, content=b"x"):
+    stamp = (bk._now() - timedelta(days=days)).strftime("%Y%m%d-%H%M%S")
+    path = dest / f"memware-{stamp}.db"
+    path.write_bytes(content)
+    return path
+
+
+def test_retention_never_keeps_an_empty_leftover_in_place_of_a_good_snapshot(tmp_path):
+    """It keeps the oldest file of each age band, and the leftover would be the oldest here."""
+    _dated(tmp_path, 0)
+    good = _dated(tmp_path, 5)
+    empty = _dated(tmp_path, 6, b"")
+    os.utime(empty, (0, 0))
+    bk.apply_retention(tmp_path, [1, 3, 7, 14])
+    assert good.exists() and not empty.exists()
+
+
+def test_restore_picks_the_newest_snapshot_that_is_not_empty(tmp_path, capsys):
+    db = _seed(tmp_path / "m.db", 4)
+    dest = tmp_path / "bk"
+    snap = bk.snapshot(db, dest)
+    (dest / "memware-29990101-000000.db").touch()
+    assert main(["--db", str(db), "--json", "restore", "--dest", str(dest)]) == 0
+    assert json.loads(capsys.readouterr().out)["restored_from"] == str(snap)
+
+
+def test_retention_clears_an_old_unfinished_snapshot_and_leaves_a_recent_one(tmp_path):
+    """Each killed backup leaves a file as large as the store, in a folder that is often synced."""
+    old = tmp_path / ".memware-20260101-000000.db.ab12.mw-tmp"
+    journal = tmp_path / f"{old.name}-journal"
+    running = tmp_path / ".memware-20260102-000000.db.cd34.mw-tmp"
+    for f in (old, journal, running):
+        f.write_bytes(b"x")
+    os.utime(old, (0, 0))
+    os.utime(journal, (0, 0))
+    assert sorted(bk.apply_retention(tmp_path, [1, 3, 7, 14])) == sorted([old, journal])
+    assert running.exists()
+
+
+def test_a_snapshot_reaches_the_disk_before_it_takes_its_name(tmp_path, monkeypatch):
+    db = _seed(tmp_path / "m.db")
+    dest = tmp_path / "backups"
+
+    def full(fd):
+        assert bk.list_snapshots(dest) == []
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "fsync", full)
+    with pytest.raises(OSError, match="No space"):
+        bk.snapshot(db, dest)
+    _assert_nothing_published(dest)
+
+    def unsupported(fd):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    monkeypatch.setattr(os, "fsync", unsupported)
+    assert bk.list_snapshots(dest) == [] and bk.snapshot(db, dest).exists()
+
+
+def test_a_rename_that_fails_leaves_the_older_snapshots_alone(tmp_path, monkeypatch):
+    db = _seed(tmp_path / "m.db")
+    dest = tmp_path / "backups"
+    dest.mkdir()
+    older = _dated(dest, 2)
+
+    def refuse(src, dst):
+        raise OSError(errno.EDEADLK, "Resource deadlock avoided")
+
+    monkeypatch.setattr(os, "replace", refuse)
+    with pytest.raises(OSError, match="deadlock"):
+        bk.snapshot(db, dest)
+    assert list(dest.iterdir()) == [older]
+
+
+def test_nuke_removes_what_a_killed_snapshot_left(tmp_path, capsys, monkeypatch):
+    """A process killed mid-snapshot runs no cleanup, and its temp file holds transcript text."""
+    monkeypatch.setenv("MEMWARE_HOME", str(tmp_path / "home"))
+    db = _seed(tmp_path / "m.db", 1)
+    dest = tmp_path / "bk"
+    main(["--db", str(db), "config", "backup.dest", str(dest)])
+    dest.mkdir()
+    left = [dest / ".memware-20260101-000000.db.ab12.mw-tmp"]
+    left.append(dest / f"{left[0].name}-journal")
+    for f in left:
+        f.write_bytes(b"transcript text")
+    assert main(["--db", str(db), "nuke", "--confirm", "DELETE ALL MEMWARE DATA"]) == 0
+    assert not [f for f in left if f.exists()]

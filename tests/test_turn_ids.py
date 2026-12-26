@@ -3,6 +3,8 @@ on it."""
 
 from __future__ import annotations
 
+import contextlib
+import os
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,6 +13,7 @@ import pytest
 
 from memware import backup as bk
 from memware import derive as md
+from memware.cli import main
 from memware.passage import index_turn
 from memware.store import SCHEMA, SCHEMA_VERSION, Store
 
@@ -178,37 +181,139 @@ def test_restoring_the_safety_copy_brings_its_watermark_back(
     assert _watermark(db) == 3
 
 
-def test_a_restore_that_fails_to_copy_leaves_the_store_and_does_not_raise_the_watermark(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("live", [1, 3], ids=["below", "above"])
+def test_a_restore_that_fails_leaves_the_store_and_its_watermark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: int
 ):
     db = tmp_path / "s.db"
     with Store(db) as s:
         for n in (1, 2, 3):
             _add(s, n, f"turn {n}")
-    _derived_to(db, 3)
+    _derived_to(db, 2)
     snap = bk.snapshot(db, tmp_path / "backups")
-    _derived_to(db, 1)  # below the snapshot's
-    copy = bk.shutil.copy2
+    _derived_to(db, live)
+    monkeypatch.setattr(bk, "RESTORE_WAIT_MS", 200)
 
-    def fail_on_the_snapshot(src: Path, dst: Path) -> None:
-        if src == snap:
-            raise OSError("disk full")
-        copy(src, dst)
+    with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            bk.restore(snap, db)
+        writer.execute("ROLLBACK")
 
-    monkeypatch.setattr(bk.shutil, "copy2", fail_on_the_snapshot)
-    with pytest.raises(OSError, match="disk full"):
-        bk.restore(snap, db)
-
-    assert _watermark(db) == 1
+    assert _watermark(db) == live
     with Store(db) as s:
         assert s.stats()["turns"] == 3
+    assert bk.restore(snap, db).exists()  # nothing is left held: the next one goes through
+
+
+def test_a_crash_before_the_store_is_replaced_never_leaves_the_watermark_high(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A killed process puts nothing back. A low watermark reads turns again; a high one skips."""
+    db = tmp_path / "s.db"
+    with Store(db) as s:
+        for n in (1, 2, 3):
+            _add(s, n, f"turn {n}")
+    _derived_to(db, 1)
+    snap = bk.snapshot(db, tmp_path / "backups")
+    _derived_to(db, 3)
+    seen = []
+    monkeypatch.setattr(bk, "_write_into", lambda snap, store: seen.append(_watermark(db)))
+    bk.restore(snap, db)
+    assert seen == [1]
+
+
+def test_a_restore_waits_for_no_derive_and_says_one_is_running(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    """A derive that ends after the restore would write its own, higher watermark back."""
+    db = tmp_path / "s.db"
+    with Store(db) as s:
+        _add(s, 1, "one")
+    _derived_to(db, 1)
+    snap = bk.snapshot(db, tmp_path / "backups")
+    running = md.RunLock(md.state_path(db))
+    assert running.acquire()
+    try:
+        assert main(["--db", str(db), "restore", "--from", str(snap)]) == 2
+    finally:
+        running.release()
+    assert "a derive is running" in capsys.readouterr().err
+    assert not list(tmp_path.glob("*.pre-restore-*"))
+    assert main(["--db", str(db), "restore", "--from", str(snap)]) == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks need privileges on Windows")
+def test_a_linked_store_keeps_its_watermark_beside_the_link(tmp_path: Path):
+    real = tmp_path / "real" / "s.db"
+    with Store(real) as s:
+        for n in (1, 2, 3):
+            _add(s, n, f"turn {n}")
+    link = tmp_path / "s.db"
+    link.symlink_to(real)
+    _derived_to(link, 1)
+    snap = bk.snapshot(link, tmp_path / "backups")
+    _derived_to(link, 3)
+
+    bk.restore(snap, link)
+
+    assert _watermark(link) == 1
+    assert not md.state_path(real).exists()
+
+
+def test_each_safety_copy_has_its_own_watermark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    db = tmp_path / "s.db"
+    with Store(db) as s:
+        for n in (1, 2, 3):
+            _add(s, n, f"turn {n}")
+    _derived_to(db, 1)
+    snap = bk.snapshot(db, tmp_path / "backups")
+    now = bk._now()
+    monkeypatch.setattr(bk, "_now", lambda: now)  # both restores in one second
+
+    _derived_to(db, 2)
+    first = bk.restore(snap, db)
+    _derived_to(db, 3)
+    second = bk.restore(snap, db)
+
+    assert (_watermark(first), _watermark(second)) == (2, 3)
+
+
+def test_a_damaged_store_keeps_its_log_and_its_watermark_in_the_safety_copy(tmp_path: Path):
+    db = tmp_path / "s.db"
+    with Store(db) as s:
+        _add(s, 1, "one")
+    snap = bk.snapshot(db, tmp_path / "backups")
+    _derived_to(db, 7)
+    db.write_bytes(b"not a database " * 100)
+    Path(f"{db}-wal").write_bytes(b"old log")
+
+    safety = bk.restore(snap, db)
+
+    assert Path(f"{safety}-wal").read_bytes() == b"old log"
+    assert (_watermark(safety), _watermark(db)) == (7, 0)
+    with Store(db) as s:
+        assert _add(s, 2, "after the restore") == 8
+
+
+def test_nuke_removes_the_watermarks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MEMWARE_HOME", str(tmp_path / "home"))
+    db = tmp_path / "s.db"
+    with Store(db) as s:
+        _add(s, 1, "one")
+    _derived_to(db, 1)
+    dest = tmp_path / "backups"
+    snap = bk.snapshot(db, dest)
+    main(["--db", str(db), "config", "backup.dest", str(dest)])
+    assert main(["--db", str(db), "nuke", "--confirm", "DELETE ALL MEMWARE DATA"]) == 0
+    assert not md.state_path(db).exists() and not md.state_path(snap).exists()
 
 
 def test_retention_removes_the_watermark_with_its_snapshot(tmp_path: Path):
     old = tmp_path / "memware-20200101-000000.db"
     new = tmp_path / "memware-20200102-000000.db"
     for snap in (old, new):
-        snap.touch()
+        snap.write_bytes(b"x")
         md.state_path(snap).touch()
 
     assert bk.apply_retention(tmp_path, [1]) == [old]
