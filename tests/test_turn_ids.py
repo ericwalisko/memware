@@ -134,6 +134,35 @@ def test_an_upgrade_that_runs_out_of_space_says_so_and_changes_nothing(
     conn.close()
 
 
+def test_an_upgrade_whose_write_the_system_refuses_reports_that_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Here SQLite rolls the transaction back by itself, unlike at ``max_page_count``, and a second
+    ROLLBACK would hide the error behind "no transaction is active"."""
+    resource = pytest.importorskip("resource", reason="POSIX-only")
+    db = tmp_path / "v3.db"
+    _version_3_store(db, ["x" * 20_000] * 300)  # past SQLite's page cache, so it writes early
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+
+    def no_room(self: Store, from_version: int) -> None:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1_000_000, hard))
+
+    with monkeypatch.context() as m:
+        m.setattr(Store, "_safety_snapshot", no_room)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+                Store(db)
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    conn = sqlite3.connect(db)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("SELECT count(*), sum(length(text)) FROM turn").fetchone() == (
+        300,
+        6_000_000,
+    )
+    conn.close()
+
+
 def test_a_failed_upgrade_leaves_version_3_and_the_next_open_finishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

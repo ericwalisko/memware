@@ -22,6 +22,7 @@ import pytest
 
 from memware import derive as md
 from memware.cli import main
+from memware.ledger import assert_belief
 from memware.store import Store
 
 TURNS = [
@@ -245,10 +246,46 @@ def test_parse_model_json_strips_fences_and_salvages():
         md.parse_model_json("I could not find any facts in these excerpts.")
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        'Excerpt 1 is a checklist item ("- [ ] run the tests"), nothing durable.',
+        "- [ ] run the tests",
+        "- [] run the tests",
+        "The excerpt only declares `items[]`.",
+    ],
+)
+def test_empty_brackets_in_prose_are_not_an_answer(reply):
+    with pytest.raises(ValueError, match="no usable JSON"):
+        md.parse_model_json(reply)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "[]",
+        "[\n]",
+        "```json\n[]\n```",
+        "No durable facts in these excerpts.\n\n[]",
+        "Nothing durable: []",
+        "Nothing durable - [] for both excerpts.",
+        "[]\n\nBoth excerpts are snapshots.",
+        "Here is the result:\n```json\n[]\n```\nNothing qualified.",
+        "Here is the result:\n```json[]```",
+        "Nothing durable: _[]_",
+    ],
+)
+def test_a_plain_empty_array_is_an_answer_with_prose_around_it(reply):
+    assert md.parse_model_json(reply) == []
+
+
 def test_reliability_stays_below_a_human_stated_belief():
     """0.5 is what makes gate_conflicts route a challenge to review."""
     assert md.RELIABILITY == 0.5
     assert md.POLICY.value == "gate_conflicts"
+
+
+PORTS = [("proxy", "3119"), ("gateway", "8443"), ("metrics", "9100")]
 
 
 # ── batching: regions from every session go to the provider in provider-sized chunks ──
@@ -268,6 +305,20 @@ def test_small_chunks_mean_more_calls_each_numbered_from_1(db, monkeypatch, caps
     assert all(p.startswith("[1] ") for p in prov.prompts)
     out = capsys.readouterr().out
     assert "0.11.0" in out and "127.0.0.1:3119" in out
+
+
+def test_the_second_calls_answers_land_on_its_own_excerpts():
+    regions = [f"The {name} port is now set to {port}." for name, port in PORTS]
+    keep = [
+        _keep(n, region, f"{name} port", "set to", port)
+        for n, region, (name, port) in zip((1, 2, 1), regions, PORTS, strict=True)
+    ]
+    prov = StubProvider([keep[:2], keep[2:]])
+    prov.chunk = 2
+    got = md.derive_triples(prov, regions)
+    assert [(i, c and c["value"], why) for i, c, why in got] == [
+        (i, port, None) for i, (_, port) in enumerate(PORTS)
+    ]
 
 
 # ── dry run, apply, and the watermark ───────────────────────────────────
@@ -340,6 +391,7 @@ UNUSABLE = {
     "prose-citing-an-excerpt": "Excerpt [1] is a task instruction, so nothing in it is durable.",
     "numbers-as-text": '[{"n": "1", "keep": false}]',
     "other-excerpts": '[{"n": 99, "keep": false}]',
+    "checkbox": "Excerpt 1 is a checklist item (- [ ] run the tests), nothing durable.",
 }
 
 
@@ -423,6 +475,33 @@ def test_a_failed_re_derive_never_moves_the_watermark_back(db, tmp_path, monkeyp
     assert _derive(db, state, "--apply", "--since", "0") == md.EXIT_FAIL
     saved = json.loads(state.read_text())
     assert saved["watermark"] == 4 and saved["runs"] == 1
+
+
+def test_a_failed_re_derive_and_its_retry_open_a_review_once(tmp_path, monkeypatch, capsys):
+    """Session a holds turns 1 and 3, session b turn 2, all read before. Re-read from 0, turn 3
+    answers and turn 2 fails: the retry starts at 1 and reads turn 3 again."""
+    db, state = str(tmp_path / "m.db"), tmp_path / "state.json"
+    texts = [("a", 1, ENGINE), ("b", 1, PROXY), ("a", 2, "The proxy port is now set to 3119.")]
+    with Store(db) as s:
+        s.conn.executemany(
+            "INSERT INTO turn(id,session,seq,ts,role,text,source,harness) "
+            "VALUES (?,?,?,'2026-09-01T09:00:00Z','user',?,?,'generic')",
+            [(i, s_id, seq, text, f"{s_id}.jsonl") for i, (s_id, seq, text) in enumerate(texts, 1)],
+        )
+        s.conn.commit()
+        assert_belief(
+            s, "proxy port", "set to", "4000", valid_from="2026-08-01T00:00:00Z", reliability=1.0
+        )
+    md.save_state(state, {"watermark": 3, "runs": 1, "last_run": "2026-09-01T00:00:00Z"})
+    keep_port = _keep(2, texts[2][2], "proxy port", "set to", "3119")
+    failing(monkeypatch, [[KEEP_ENGINE, keep_port]], fail_on="deepseek", chunk=2)
+    assert _derive(db, state, "--apply", "--since", "0") == md.EXIT_FAIL
+    assert "retry       : --since 1" in capsys.readouterr().out
+    stub(monkeypatch, [[{**KEEP_PROXY, "n": 1}, keep_port]], chunk=2)
+    assert _derive(db, state, "--apply", "--since", "1") == 0
+    with Store(db) as s:
+        assert s.conn.execute("SELECT count(*) FROM review").fetchone()[0] == 1
+    assert json.loads(state.read_text())["watermark"] == 3
 
 
 def test_an_excerpt_that_always_fails_holds_the_watermark_until_since_passes_it(
