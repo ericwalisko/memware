@@ -752,7 +752,12 @@ def _call_chunk(provider: Any, chunk: list[str], offset: int, verbose: bool = Fa
     numbered = "\n\n".join(f"[{offset + i + 1}] {r}" for i, r in enumerate(chunk))
     for attempt in (1, 2):
         try:
-            return parse_model_json(provider.complete(SYSTEM, numbered))
+            answers = parse_model_json(provider.complete(SYSTEM, numbered))
+            # Prose that cites excerpt [1] parses as the list [1], which answers nothing.
+            asked = range(offset + 1, offset + len(chunk) + 1)
+            if answers and not any(isinstance(a, dict) and a.get("n") in asked for a in answers):
+                raise ValueError("the reply answers none of the excerpts it was asked about")
+            return answers
         except (ProviderUnavailable, ProviderConfigError):
             raise
         except Exception as e:
