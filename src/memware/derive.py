@@ -723,6 +723,12 @@ def validate(item: dict[str, Any], region: str) -> tuple[dict[str, str] | None, 
     return {"subject": subject, "relation": relation, "value": value}, None
 
 
+_NOT_AN_ARRAY = re.compile(r"\w\[\s*\]|^\s*[-*+] +\[\] +\S|\[ +\] +\S", re.MULTILINE)
+"""Empty brackets that are not the empty answer: ``items[]`` in code, a ``- [ ] run the tests``
+checkbox. Narrow on purpose: a model may write a sentence around a plain ``[]``, and refusing that
+would hold the watermark at excerpts it did read."""
+
+
 def parse_model_json(raw: str) -> list[Any]:
     """Parse the array; if that fails, salvage the objects that are intact."""
     s = raw.strip()
@@ -732,7 +738,8 @@ def parse_model_json(raw: str) -> list[Any]:
     if i != -1 and j != -1:
         try:
             got = json.loads(s[i : j + 1])
-            return got if isinstance(got, list) else [got]
+            if got or not _NOT_AN_ARRAY.search(s):
+                return got if isinstance(got, list) else [got]
         except json.JSONDecodeError:
             pass
     salvaged = []
@@ -1321,7 +1328,7 @@ def plan(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any]) -> int
     say(f"state       : {sp}")
     say(f"watermark   : {watermark} -> {head} ({head - watermark} new turns)")
     say("mode        : PLAN (no model call, no writes)\n")
-    # Numbered as the model would see them: a run sends "[n] <excerpt>", n across all chunks.
+    # Numbered across the whole run. In a run each model call numbers its own excerpts from 1.
     for n, (session, turn, region) in enumerate(gathered, 1):
         say(f"  [{n}] {region}")
         say(f"      session {session}  source {source_pointer(session, int(turn['id']))}")
@@ -1397,10 +1404,10 @@ def _run_locked(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any],
     before = int(state["watermark"])
     if failed:
         # Excerpts go up session by session, so turn ids are not in call order: stop before the
-        # lowest turn left unread. A candidate past where the watermark will sit is dropped, as
-        # the retry reads its turn again.
+        # lowest turn left unread. A candidate past that turn is dropped, as the retry reads its
+        # turn again: written now, a conflict would open the same review twice.
         head = min(int(turn["id"]) for _, turn, _ in gathered[failed[0].done :]) - 1
-        candidates = [c for c in candidates if c["turn_id"] <= max(head, before)]
+        candidates = [c for c in candidates if c["turn_id"] <= head]
     candidates = dedupe_run(candidates)
 
     counts: dict[str, int] = {}
