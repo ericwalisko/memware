@@ -14,6 +14,9 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
+import time
+from contextlib import closing
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
@@ -28,6 +31,8 @@ from memware.ingest import (
     is_no_capture,
     no_capture_paths,
 )
+from memware.residue import FTS_TABLES
+from memware.store import BUSY_TIMEOUT_MS
 
 SNAPSHOT_GLOB = "memware-*.db"
 _SNAPSHOT_RE = re.compile(r"memware-(\d{8}-\d{6})\.db$")
@@ -57,6 +62,19 @@ def _unusable(path: Path) -> str | None:
     return None if verdict == "ok" else verdict
 
 
+def _mend_indexes(path: Path) -> bool:
+    """Rebuild the search indexes of a snapshot being made, and say whether it is usable then. They
+    hold nothing the tables do not, so damage in one must not stop every backup of a store whose
+    turns and beliefs are whole."""
+    try:
+        with closing(sqlite3.connect(path)) as con, con:
+            for table in FTS_TABLES:
+                con.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')")
+    except sqlite3.Error:
+        return False
+    return _unusable(path) is None
+
+
 def _flush(path: Path) -> None:
     """Force ``path`` to the disk. ``VACUUM INTO`` does not, so a power loss just after the rename
     could leave the snapshot's name on a file whose content never arrived."""
@@ -76,6 +94,8 @@ def snapshot(store_path: str | os.PathLike[str], dest_dir: str | os.PathLike[str
     if not src.exists():
         raise FileNotFoundError(f"no store at {src}")
     dest = private_dir(Path(dest_dir).expanduser())
+    # Before the copy is made: an old one as large as the store may be what fills the disk.
+    _clear_old(list_partials(dest))
     out = dest / f"memware-{_now().strftime('%Y%m%d-%H%M%S')}.db"
     # Built under a name list_snapshots() does not match, and renamed to ``out`` only once it is
     # complete and checked, so a failure never leaves a file that passes for a backup.
@@ -88,15 +108,22 @@ def snapshot(store_path: str | os.PathLike[str], dest_dir: str | os.PathLike[str
         finally:
             con.close()
         why = _unusable(tmp)
-        if why:
+        if why and not _mend_indexes(tmp):
             raise InvalidSnapshot(f"snapshot of {src} is not usable: {why}")
         tighten(tmp)
         _flush(tmp)
         os.replace(tmp, out)
     finally:
-        for suffix in ("", "-journal", "-wal", "-shm"):
-            Path(f"{tmp}{suffix}").unlink(missing_ok=True)
+        _discard(tmp)
     return out
+
+
+def _discard(tmp: Path) -> None:
+    """Remove a temp database and the files SQLite put beside it. Never raises, which would hide
+    the error that led here: Windows refuses while another program has the file open."""
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        with contextlib.suppress(OSError):
+            Path(f"{tmp}{suffix}").unlink()
 
 
 def list_snapshots(dest_dir: str | os.PathLike[str]) -> list[Path]:
@@ -120,16 +147,23 @@ def _size(p: Path) -> int:
 def list_partials(dest_dir: str | os.PathLike[str]) -> list[Path]:
     """What is left of snapshots that never finished: the temp files of a killed process, which runs
     no cleanup, and the empty ``memware-*.db`` an older memware left when it failed. The temp files
-    can hold transcript text, so ``nuke`` deletes them, ``scan`` reads them and
-    :func:`apply_retention` clears old ones."""
+    can hold transcript text, so ``nuke`` deletes them, ``scan`` reads them and the next
+    :func:`snapshot` clears old ones."""
     dest = Path(dest_dir).expanduser()
     empty = [p for p in dest.glob(SNAPSHOT_GLOB) if _SNAPSHOT_RE.search(p.name) and not _size(p)]
     return sorted([*dest.glob(".memware-*.mw-tmp*"), *empty])
 
 
 PARTIAL_KEEP_HOURS = 24.0
-"""How long :func:`apply_retention` leaves an unfinished snapshot alone. One this old belongs to no
-running backup, on this machine or on another that shares the destination."""
+"""How long :func:`snapshot` and :func:`restore` leave an unfinished file alone. One this old
+belongs to nothing that still runs, on this machine or on another that shares the destination."""
+
+
+def _clear_old(partials: list[Path]) -> None:
+    for p in partials:
+        with contextlib.suppress(OSError):  # gone, or held open: the next backup tries again
+            if _now().timestamp() - p.stat().st_mtime > PARTIAL_KEEP_HOURS * 3600:
+                p.unlink()
 
 
 def _stamp(p: Path) -> datetime:
@@ -160,18 +194,11 @@ def apply_retention(dest_dir: str | os.PathLike[str], keep_days: list[int]) -> l
     pass it crosses into the next band and stays kept, i.e. the same file serves as the ~1-,
     then ~3-, ~7-, ~14-day-old. Everything else, and anything older than the largest tier,
     is pruned. Result: always a ~1-day-old, roughly one per tier (they drift; that's fine),
-    and a bounded pile of ~len(keep_days)+1. Unfinished snapshots (:func:`list_partials`) go once
-    they are :data:`PARTIAL_KEEP_HOURS` old. Returns the deleted paths."""
-    now = _now()
-    deleted = []
-    for p in list_partials(dest_dir):
-        with contextlib.suppress(OSError):  # gone, or held open: the next backup tries again
-            if now.timestamp() - p.stat().st_mtime > PARTIAL_KEEP_HOURS * 3600:
-                p.unlink()
-                deleted.append(p)
+    and a bounded pile of ~len(keep_days)+1. Returns the deleted paths."""
     snaps = list_snapshots(dest_dir)  # newest first
     if not snaps:
-        return deleted
+        return []
+    now = _now()
     days = sorted(set(int(d) for d in keep_days))
     keep: set[Path] = {snaps[0]}  # always the freshest
     edges = [0.0, *[float(d) for d in days]]
@@ -179,6 +206,7 @@ def apply_retention(dest_dir: str | os.PathLike[str], keep_days: list[int]) -> l
         band = [p for p in snaps if lo < _age_days(p, now) <= hi]
         if band:
             keep.add(band[-1])  # oldest in the band (snaps are newest-first) -> promotes forward
+    deleted = []
     for p in snaps:
         if p not in keep:  # includes anything older than the largest tier
             p.unlink(missing_ok=True)
@@ -291,10 +319,148 @@ def mirror_transcripts(
     return result
 
 
+RESTORE_WAIT_MS = BUSY_TIMEOUT_MS
+"""How long a restore waits for another connection's lock on the store before giving up."""
+
+_LOGS = ("-wal", "-journal")
+"""The suffixes of the files beside a store that hold content. Its ``-shm`` is only an index."""
+
+
+def _temp_beside(path: Path) -> Path:
+    return path.with_name(f".{path.name}.{uuid4().hex}.mw-tmp")
+
+
+def list_restore_partials(store_path: str | os.PathLike[str]) -> list[Path]:
+    """What a killed restore left beside the store: temp files as large as the store, which hold
+    transcript text. ``nuke`` deletes them, ``scan`` reads them and the next :func:`restore` clears
+    old ones."""
+    given = Path(store_path).expanduser()
+    return sorted(
+        {p for s in (given, given.resolve()) for p in s.parent.glob(f".{s.stem}.*.mw-tmp*")}
+    )
+
+
+def _not_damage(e: sqlite3.DatabaseError) -> bool:
+    """Whether SQLite failed for a reason outside the store's content, such as a lock or a full
+    disk. A restore stops there; a damaged store is what it is for."""
+    return isinstance(e, sqlite3.OperationalError) and e.sqlite_errorcode & 0xFF not in (
+        sqlite3.SQLITE_ERROR,
+        sqlite3.SQLITE_IOERR,
+    )
+
+
+def _set_aside(store: Path, wanted: Path) -> tuple[Path, bool]:
+    """Copy the store to ``wanted``, or to a numbered name beside it if that one is taken. Returns
+    the copy and whether SQLite could read the store.
+
+    ``VACUUM INTO`` reads through the write-ahead log, where committed rows can sit for as long
+    as any connection is open; copying the main file alone leaves them out. A store SQLite cannot
+    read is copied byte for byte, with its log. The log is saved before SQLite opens the store,
+    since closing the last connection deletes it, and put back afterwards. The vacuum writes to a
+    temp name: SQLite deletes a log it finds beside the empty file it is about to fill."""
+    copy, n = wanted, 0
+    while not create_private(copy):  # never write over an earlier safety copy
+        n += 1
+        copy = wanted.with_name(f"{wanted.stem}-{n}.db")
+    tmp = _temp_beside(copy)
+    saved = []
+    damaged = False
+    try:
+        for suffix in _LOGS:
+            with contextlib.suppress(FileNotFoundError):  # none, or a last client just closed
+                with Path(f"{store}{suffix}").open("rb"):
+                    create_private(f"{copy}{suffix}")
+                shutil.copyfile(f"{store}{suffix}", f"{copy}{suffix}")
+                saved.append(suffix)
+        # SQLite reads an empty store as an empty database, and deletes the log beside it.
+        damaged = not _size(store) and any(_size(Path(f"{copy}{suffix}")) for suffix in saved)
+        if not damaged:
+            create_private(tmp)
+            with closing(sqlite3.connect(store, timeout=RESTORE_WAIT_MS / 1000)) as con:
+                try:
+                    con.execute("VACUUM INTO ?", (str(tmp),))
+                except sqlite3.DatabaseError as e:
+                    if _not_damage(e):
+                        raise
+                    damaged = True
+                    shutil.copyfile(store, copy)
+        if damaged:
+            for suffix in saved:
+                _flush(Path(f"{copy}{suffix}"))
+        else:
+            for suffix in _LOGS:  # their commits are in the copy, and SQLite would replay them
+                Path(f"{copy}{suffix}").unlink(missing_ok=True)
+            os.replace(tmp, copy)
+        _flush(copy)  # to disk before the store is touched
+    except BaseException:
+        with contextlib.suppress(OSError):  # a log that cannot go back stays beside the copy
+            for suffix in saved if damaged else ():
+                if not Path(f"{store}{suffix}").exists():
+                    shutil.move(f"{copy}{suffix}", f"{store}{suffix}")
+            _discard(copy)
+        raise
+    finally:
+        _discard(tmp)
+    for suffix in saved if damaged else ():
+        if not Path(f"{store}{suffix}").exists():
+            shutil.copyfile(f"{copy}{suffix}", f"{store}{suffix}")
+    return copy, not damaged
+
+
+def _write_into(snap: Path, store: Path) -> None:
+    """Replace the store's contents with the snapshot's through SQLite's backup API: one
+    transaction under SQLite's locks, so a failure leaves the store as it was, and a client that
+    has it open goes on to read the restored rows."""
+    deadline = time.monotonic() + RESTORE_WAIT_MS / 1000
+
+    def give_up(status: int, _remaining: int, _total: int) -> None:
+        # Connection.backup retries a locked database for ever unless this raises
+        locked = status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+        if locked and time.monotonic() >= deadline:
+            raise sqlite3.OperationalError(
+                "database is locked: close Claude Code and other memware clients, then restore again"
+            )
+
+    create_private(store)
+    with closing(sqlite3.connect(snap)) as src, closing(sqlite3.connect(store, timeout=0.1)) as dst:
+        page_size = "PRAGMA page_size"
+        if src.execute(page_size).fetchone() != dst.execute(page_size).fetchone():
+            # a database in WAL mode cannot change page size; this raises if a client has it open
+            dst.execute("PRAGMA journal_mode=DELETE")
+        src.backup(dst, progress=give_up, sleep=0.05)
+
+
+def _put_in_place(snap: Path, store: Path) -> None:
+    """Make ``snap`` the store where there is none, or one SQLite cannot write into. It is built
+    under a temp name first, so a failure leaves whatever was there. The old log goes before the
+    rename: SQLite would replay it into the new file."""
+    tmp = _temp_beside(store)
+    try:
+        _write_into(snap, tmp)
+        _flush(tmp)
+        try:
+            for suffix in (*_LOGS, "-shm"):
+                Path(f"{store}{suffix}").unlink(missing_ok=True)
+            os.replace(tmp, store)
+        except PermissionError as e:
+            if sys.platform != "win32":
+                raise
+            raise PermissionError(  # Windows deletes no file that is open, the log first of all
+                e.errno,
+                "a damaged store is in use: close Claude Code and other memware clients, "
+                "then restore again",
+                str(store),
+            ) from e
+    finally:
+        _discard(tmp)
+
+
 def restore(snapshot_path: str | os.PathLike[str], store_path: str | os.PathLike[str]) -> Path:
     """Replace the store with a snapshot, after safety-copying the current store aside.
     Returns the path of the safety copy of the previous store (or a note if none existed).
-    Raises :class:`InvalidSnapshot`, with the store untouched, for an empty or broken file."""
+
+    Raises :class:`InvalidSnapshot` for an empty or broken file, and sqlite3.OperationalError when
+    the store stays locked for :data:`RESTORE_WAIT_MS`. Either way the store is untouched."""
     snap = Path(snapshot_path).expanduser()
     if not snap.exists():
         raise FileNotFoundError(f"no snapshot at {snap}")
@@ -303,12 +469,20 @@ def restore(snapshot_path: str | os.PathLike[str], store_path: str | os.PathLike
         raise InvalidSnapshot(f"{snap} is not a usable snapshot: {why}")
     store = Path(store_path).expanduser()
     private_dir(store.parent)
+    _clear_old(list_restore_partials(store))
     backup_of_current = store.with_suffix(f".pre-restore-{_now().strftime('%Y%m%d-%H%M%S')}.db")
+    store = store.resolve()  # through a link: SQLite keeps the -wal beside the real file
+    readable = False
     if store.exists():
-        shutil.copy2(store, backup_of_current)
-        tighten(backup_of_current)
-    for suffix in ("-wal", "-shm"):
-        Path(str(store) + suffix).unlink(missing_ok=True)  # drop stale WAL of the old store
-    shutil.copy2(snap, store)
-    tighten_store(store)  # a snapshot an older memware wrote is 0644, and copy2 keeps its mode
+        backup_of_current, readable = _set_aside(store, backup_of_current)
+    if readable:
+        try:
+            _write_into(snap, store)
+        except sqlite3.OperationalError:
+            raise  # locked, or out of disk
+        except sqlite3.DatabaseError:  # a file cut short by free pages: read, but not written
+            readable = False
+    if not readable:
+        _put_in_place(snap, store)
+    tighten_store(store)
     return backup_of_current

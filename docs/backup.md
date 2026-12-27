@@ -111,7 +111,11 @@ memware restore --from ~/Dropbox/memware/memware-20260901-030000.db
 ```
 
 Restore copies the current store aside first (`memware.pre-restore-*.db`), so a restore is
-itself reversible.
+itself reversible. The copy includes commits still in the write-ahead log. Close Claude Code and
+other memware clients before you restore: something one of them writes while the restore is
+running can be lost. A snapshot that is empty or damaged is refused, and so is a store that stays
+locked for 60 seconds. Either way the store is left as it was. A store too damaged for SQLite to
+read is set aside byte for byte, with its `-wal` file if it has one.
 
 ## Delete everything (guarded)
 

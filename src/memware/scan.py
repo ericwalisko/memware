@@ -19,7 +19,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from memware.backup import list_partials
+from memware.backup import list_partials, list_restore_partials
 from memware.ingest import (
     capture_exclude_patterns,
     default_skip_markers,
@@ -199,7 +199,11 @@ def scan(
     # restore sets the old store aside beside the path it was given, which may be a link
     pattern = f"{link.stem}.pre-restore-*.db"
     for copy in sorted(
-        {*link.parent.glob(pattern), *store.parent.glob(f"{store.stem}.pre-restore-*.db")}
+        {
+            *link.parent.glob(pattern),
+            *store.parent.glob(f"{store.stem}.pre-restore-*.db"),
+            *list_restore_partials(link),
+        }
     ):
         try:
             copies.append(check_file(copy, value, tokens))
