@@ -6,7 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Upgrade notes
+- **The first open after upgrading rebuilds the `turn` table** (schema version 4). Every row keeps
+  its id. While it runs it needs free disk space of about 1.2 times the store's size, and as much as
+  the store again for the snapshot it takes first if your backup folder is on the same disk. The
+  store file is about 1.4 times as large afterwards, and new turns use that space. A 200 MB test
+  store took about a second. Run `memware stats` once after upgrading, so that it is not left to
+  the prompt hook, which has 10 seconds.
+- **Turns already given a reused id cannot be detected.** If `derive` may have skipped some,
+  `memware derive --since 0 --apply` reads from the start. A capped run prints the `--since N`
+  that reads on, so repeat with it until a run is not capped.
+
 ### Fixed
+- **A deleted turn's id is no longer issued to a new turn.** After deleting the newest turns,
+  `derive` could skip the next ones as already read, and a belief's `/turn/<id>` citation could
+  resolve to other text. A citation of a rewritten transcript's old turns now dangles (`memware
+  stats` counts it) instead of resolving to whatever took the id.
+- **`restore` takes the derive watermark back with the store.** Each snapshot now has a
+  `.derive.json` beside it. For a snapshot without one, `derive` reads again from the highest turn
+  its beliefs cite. `restore` refuses while a derive runs. A `--state` file of your own is not
+  touched. If the store was replaced and a later step fails, it says so and names the safety copy.
 - **A failed snapshot is no longer published as a backup.** `backup` writes to a temp file, checks
   it, then renames it to `memware-<stamp>.db`; a failure removes the temp file. `restore` refuses
   an empty or broken file and leaves the store as it was. An empty `memware-*.db` an older version

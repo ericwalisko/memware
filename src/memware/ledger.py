@@ -397,6 +397,15 @@ def pointer_turn(source: object) -> int | None:
     return int(m.group(2)) if m else None
 
 
+def highest_cited_turn(conn: sqlite3.Connection) -> int:
+    """The highest turn id any belief cites, whatever its status; 0 when none cites one. A source is
+    free text, so a number no store could reach is ignored: ids carry on from the one returned, and
+    SQLite's end at 2**63 - 1."""
+    rows = conn.execute("SELECT source FROM belief WHERE source LIKE 'memware:session/%'")
+    cited = (pointer_turn(r[0]) or 0 for r in rows)
+    return max((n for n in cited if n < 2**53), default=0)
+
+
 @dataclass(frozen=True)
 class Retraction:
     """What a retraction does, or would do. Rows are belief rows as dicts.

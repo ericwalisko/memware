@@ -16,6 +16,7 @@ import shutil
 import sqlite3
 import sys
 import time
+from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime
 from itertools import pairwise
@@ -31,8 +32,9 @@ from memware.ingest import (
     is_no_capture,
     no_capture_paths,
 )
+from memware.ledger import highest_cited_turn
 from memware.residue import FTS_TABLES
-from memware.store import BUSY_TIMEOUT_MS
+from memware.store import BUSY_TIMEOUT_MS, Store
 
 SNAPSHOT_GLOB = "memware-*.db"
 _SNAPSHOT_RE = re.compile(r"memware-(\d{8}-\d{6})\.db$")
@@ -47,11 +49,18 @@ class InvalidSnapshot(ValueError):
 
 
 def _unusable(path: Path) -> str | None:
-    """Why ``path`` cannot serve as a snapshot, or None if it can."""
+    """Why ``path`` cannot serve as a snapshot, or None if it can. Read first and opened second:
+    SQLite deletes a log it finds beside a file that is empty or not a database, and beside a
+    safety copy that log is all there is."""
+    try:
+        with path.open("rb") as f:
+            if f.read(16) != b"SQLite format 3\0":
+                return "it is empty or not a database"
+    except OSError as e:
+        return str(e)
     try:
         con = sqlite3.connect(str(path))
         try:
-            # SQLite reads an empty file as an empty database, which passes quick_check.
             if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
                 return "it holds no tables"
             verdict = str(con.execute("PRAGMA quick_check(1)").fetchone()[0])
@@ -89,7 +98,13 @@ def _flush(path: Path) -> None:
 
 
 def snapshot(store_path: str | os.PathLike[str], dest_dir: str | os.PathLike[str]) -> Path:
-    """Write a consistent snapshot of the store into ``dest_dir``; return its path."""
+    """Write a consistent snapshot of the store into ``dest_dir``; return its path.
+
+    Beside it goes the derive watermark of that moment, ``<snapshot>.derive.json``, for
+    :func:`restore`. It is read before the copy: a derive finishing in between then leaves it
+    low, which re-reads turns rather than skipping them."""
+    from memware import derive
+
     src = Path(store_path).expanduser()
     if not src.exists():
         raise FileNotFoundError(f"no store at {src}")
@@ -97,6 +112,7 @@ def snapshot(store_path: str | os.PathLike[str], dest_dir: str | os.PathLike[str
     # Before the copy is made: an old one as large as the store may be what fills the disk.
     _clear_old(list_partials(dest))
     out = dest / f"memware-{_now().strftime('%Y%m%d-%H%M%S')}.db"
+    watermark = derive.stored_watermark(derive.state_path(src)) or 0
     # Built under a name list_snapshots() does not match, and renamed to ``out`` only once it is
     # complete and checked, so a failure never leaves a file that passes for a backup.
     tmp = dest / f".{out.name}.{uuid4().hex}.mw-tmp"
@@ -115,6 +131,10 @@ def snapshot(store_path: str | os.PathLike[str], dest_dir: str | os.PathLike[str
         os.replace(tmp, out)
     finally:
         _discard(tmp)
+    state = derive.state_path(out)
+    with contextlib.suppress(OSError):  # the snapshot stands; restore copes without this
+        derive.save_state(state, {"watermark": watermark})
+        tighten(state)
     return out
 
 
@@ -206,10 +226,13 @@ def apply_retention(dest_dir: str | os.PathLike[str], keep_days: list[int]) -> l
         band = [p for p in snaps if lo < _age_days(p, now) <= hi]
         if band:
             keep.add(band[-1])  # oldest in the band (snaps are newest-first) -> promotes forward
+    from memware.derive import state_path
+
     deleted = []
     for p in snaps:
         if p not in keep:  # includes anything older than the largest tier
             p.unlink(missing_ok=True)
+            state_path(p).unlink(missing_ok=True)
             deleted.append(p)
     return deleted
 
@@ -319,6 +342,51 @@ def mirror_transcripts(
     return result
 
 
+def _query_int(db: Path, read: Callable[[sqlite3.Connection], int | None]) -> int:
+    """``read`` over the database at ``db``; 0 when it cannot answer."""
+    try:
+        with closing(sqlite3.connect(str(db))) as con:
+            return read(con) or 0
+    except sqlite3.Error:
+        return 0
+
+
+def _issued_turn_ids(db: Path) -> int:
+    """The highest turn id the store at ``db`` is known to have issued."""
+
+    def left(con: sqlite3.Connection) -> int | None:
+        return con.execute("SELECT max(id) FROM turn").fetchone()[0]  # type: ignore[no-any-return]
+
+    def counted(con: sqlite3.Connection) -> int | None:  # no such table before version 4
+        row = con.execute("SELECT seq FROM sqlite_sequence WHERE name='turn'").fetchone()
+        return row[0] if row else None
+
+    return max(_query_int(db, read) for read in (left, counted, highest_cited_turn))
+
+
+def _set_watermark(state: Path, watermark: int) -> None:
+    """Write ``watermark`` to the derive state file, keeping the rest of it."""
+    from memware import derive
+
+    derive.save_state(state, {**derive.load_state(state), "watermark": watermark})
+
+
+class RestoreUnfinished(RuntimeError):
+    """The snapshot replaced the store, and a step after that failed."""
+
+    def __init__(self, previous: Path, why: Exception) -> None:
+        kept = f"The store it replaced is saved in {previous}: keep that file. "
+        super().__init__(
+            f"the snapshot is in place, but a step after that failed: {why}. "
+            f"{kept if previous.exists() else ''}"
+            "Once the cause is fixed, `memware stats` finishes the upgrade of the store"
+        )
+
+
+class StoreInUse(RuntimeError):
+    """A derive is running on the store a restore would replace."""
+
+
 RESTORE_WAIT_MS = BUSY_TIMEOUT_MS
 """How long a restore waits for another connection's lock on the store before giving up."""
 
@@ -390,6 +458,8 @@ def _set_aside(store: Path, wanted: Path) -> tuple[Path, bool]:
         else:
             for suffix in _LOGS:  # their commits are in the copy, and SQLite would replay them
                 Path(f"{copy}{suffix}").unlink(missing_ok=True)
+            if _unusable(tmp):  # damage in a search index, or restore would refuse this copy
+                _mend_indexes(tmp)
             os.replace(tmp, copy)
         _flush(copy)  # to disk before the store is touched
     except BaseException:
@@ -402,7 +472,7 @@ def _set_aside(store: Path, wanted: Path) -> tuple[Path, bool]:
     finally:
         _discard(tmp)
     for suffix in saved if damaged else ():
-        if not Path(f"{store}{suffix}").exists():
+        if create_private(f"{store}{suffix}"):
             shutil.copyfile(f"{copy}{suffix}", f"{store}{suffix}")
     return copy, not damaged
 
@@ -459,8 +529,19 @@ def restore(snapshot_path: str | os.PathLike[str], store_path: str | os.PathLike
     """Replace the store with a snapshot, after safety-copying the current store aside.
     Returns the path of the safety copy of the previous store (or a note if none existed).
 
-    Raises :class:`InvalidSnapshot` for an empty or broken file, and sqlite3.OperationalError when
-    the store stays locked for :data:`RESTORE_WAIT_MS`. Either way the store is untouched."""
+    The derive watermark goes with the ledger: what was derived after the snapshot was taken is
+    not in it, so those turns have to be read again. A snapshot with no state beside it (an
+    older memware's, or a file copied alone) is taken to reflect the highest turn its beliefs
+    cite, and never raises the watermark. Turn ids carry on from the replaced store, so one it
+    issued is not issued to other text.
+
+    Raises :class:`InvalidSnapshot` for an empty or broken file, :class:`StoreInUse` while a
+    derive runs, and sqlite3.OperationalError when the store stays locked for
+    :data:`RESTORE_WAIT_MS`. In each case the store and its watermark are untouched. Raises
+    :class:`RestoreUnfinished` when the store was replaced and what follows failed; the watermark
+    is then low, so derive reads some turns again."""
+    from memware import derive
+
     snap = Path(snapshot_path).expanduser()
     if not snap.exists():
         raise FileNotFoundError(f"no snapshot at {snap}")
@@ -471,18 +552,60 @@ def restore(snapshot_path: str | os.PathLike[str], store_path: str | os.PathLike
     private_dir(store.parent)
     _clear_old(list_restore_partials(store))
     backup_of_current = store.with_suffix(f".pre-restore-{_now().strftime('%Y%m%d-%H%M%S')}.db")
+    # derive keeps its state beside the path it was given, which may be a link
+    state = derive.state_path(store)
+    lock = derive.RunLock(state)  # a derive that ends after the restore would write its own mark
+    if not lock.acquire():
+        raise StoreInUse(f"a derive is running ({lock.path}); restore again when it is done")
+    try:
+        return _restore_locked(snap, store, backup_of_current, state)
+    finally:
+        lock.release()
+
+
+def _restore_locked(snap: Path, store: Path, backup_of_current: Path, state: Path) -> Path:
+    """:func:`restore` once the snapshot is checked and no derive can start."""
+    from memware import derive
+
+    live = derive.stored_watermark(state)
+    saved = derive.stored_watermark(derive.state_path(snap))
+    issued = max(live or 0, saved or 0)
     store = store.resolve()  # through a link: SQLite keeps the -wal beside the real file
     readable = False
     if store.exists():
         backup_of_current, readable = _set_aside(store, backup_of_current)
-    if readable:
-        try:
-            _write_into(snap, store)
-        except sqlite3.OperationalError:
-            raise  # locked, or out of disk
-        except sqlite3.DatabaseError:  # a file cut short by free pages: read, but not written
-            readable = False
-    if not readable:
-        _put_in_place(snap, store)
-    tighten_store(store)
+        if readable:  # asked of the copy: opening a damaged store can cost it its log
+            issued = max(issued, _issued_turn_ids(backup_of_current))
+        if live is not None:  # so that restoring the safety copy takes its watermark back too
+            aside = derive.state_path(backup_of_current)
+            derive.save_state(aside, {"watermark": live})
+            tighten(aside)
+    # Only lowered before the store is replaced: a crash in between then has derive read some
+    # turns again, where a raised one would have the old store skip them.
+    if live is not None:
+        reflected = _query_int(snap, highest_cited_turn) if saved is None else saved
+        _set_watermark(state, min(live, reflected))
+    try:
+        if readable:
+            try:
+                _write_into(snap, store)
+            except sqlite3.OperationalError:
+                raise  # locked, or out of disk
+            except sqlite3.DatabaseError:  # a file cut short by free pages: read, but not written
+                readable = False
+        if not readable:
+            _put_in_place(snap, store)
+    except Exception:  # not Ctrl-C, which Python raises once SQLite has committed the copy
+        if live is not None:  # the store is as it was, so its watermark is too
+            _set_watermark(state, live)
+        raise
+    try:
+        tighten_store(store)
+        if issued:
+            with Store(store) as restored:  # which upgrades an older memware's snapshot
+                restored.reserve_turn_ids(issued)
+        if saved is not None:  # the restored ledger reflects exactly this, higher or lower
+            _set_watermark(state, saved)
+    except (OSError, sqlite3.Error) as e:
+        raise RestoreUnfinished(backup_of_current, e) from e
     return backup_of_current

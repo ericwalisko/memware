@@ -358,6 +358,8 @@ def check_file(
         wal_counts[1],
         tokens=len(tokens),
     )
+    if conn is None and not p.stat().st_size:  # SQLite would delete the log beside it
+        return replace(base, error="the file is empty")
     try:
         con = conn or _open_readonly(p)
         try:

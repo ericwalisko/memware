@@ -13,6 +13,7 @@ import pytest
 
 from memware import backup as bk
 from memware.cli import main
+from memware.residue import check_file
 from memware.store import Store
 
 MARKER = "committed after the snapshot, still only in the write-ahead log"
@@ -211,13 +212,59 @@ def test_a_partly_damaged_store_keeps_the_commits_in_its_log(tmp_path, client_op
     assert _last(safety) == (MARKER,)
 
 
-def test_an_emptied_store_keeps_the_log_beside_it(tmp_path):
+@pytest.mark.parametrize("content", [b"", b"not a database " * 100], ids=["emptied", "garbage"])
+def test_a_set_aside_log_outlives_the_restore_and_later_looks_at_the_copy(tmp_path, content):
     db, snap = _store_and_snapshot(tmp_path)
-    db.write_bytes(b"")
+    db.write_bytes(content)
     Path(f"{db}-wal").write_bytes(b"old log")
     safety = bk.restore(snap, db)
-    assert Path(f"{safety}-wal").read_bytes() == b"old log"
     assert _texts(db) == ["in the snapshot"]
+
+    with pytest.raises(bk.InvalidSnapshot):
+        bk.restore(safety, db)
+    assert check_file(safety, "old log").wal_occurrences == 1
+    assert Path(f"{safety}-wal").read_bytes() == b"old log"
+
+
+def test_a_store_locked_for_reading_too_is_not_taken_for_a_damaged_one(tmp_path, monkeypatch):
+    db, snap = _store_and_snapshot(tmp_path)
+    monkeypatch.setattr(bk, "RESTORE_WAIT_MS", 300)
+    with closing(sqlite3.connect(db, isolation_level=None)) as client:
+        client.execute("PRAGMA locking_mode=EXCLUSIVE")
+        _add_turn(client, 1, MARKER)
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            bk.restore(snap, db)
+    assert _texts(db) == ["in the snapshot", MARKER]
+    assert not list(tmp_path.glob("*.pre-restore-*"))
+
+
+def test_a_store_with_a_damaged_search_index_can_be_restored_over_and_back(tmp_path):
+    db, snap = _store_and_snapshot(tmp_path)
+    with Store(db) as s:
+        s.conn.execute(
+            "INSERT INTO passage(turn_id,ord,start_char,end_char,text) VALUES (1,0,0,5,'later')"
+        )
+        s.conn.execute("UPDATE passage_fts_data SET block=zeroblob(length(block)) WHERE id > 10")
+    safety = bk.restore(snap, db)
+    bk.restore(safety, db)
+    with Store(db) as s:
+        assert [r[0] for r in s.conn.execute("SELECT text FROM passage")] == ["later"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_a_log_put_back_beside_the_store_is_private(tmp_path, monkeypatch):
+    db, snap = _store_and_snapshot(tmp_path)
+    db.write_bytes(b"not a database " * 100)
+    Path(f"{db}-wal").write_bytes(b"old log")
+
+    def full(snap, store):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(bk, "_put_in_place", full)
+    with pytest.raises(OSError, match="No space"):
+        bk.restore(snap, db)
+    assert Path(f"{db}-wal").read_bytes() == b"old log"
+    assert Path(f"{db}-wal").stat().st_mode & 0o077 == 0
 
 
 def test_a_store_missing_only_its_last_free_page_is_restored_over(tmp_path):
