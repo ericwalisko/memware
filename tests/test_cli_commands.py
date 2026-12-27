@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import runpy
 import sys
+from pathlib import Path
 
 import pytest
 
 from memware import backup as bk
-from memware.cli import main
+from memware.cli import build_parser, main
 from memware.cli.nuke import NUKE_PHRASE
 from memware.store import Store
 
@@ -102,6 +104,44 @@ def test_restore_without_a_file_takes_the_newest_snapshot_in_the_destination(tmp
     assert main(["--db", str(db), "--json", "restore", "--dest", str(dest)]) == 0
     assert json.loads(capsys.readouterr().out)["restored_from"] == str(new)
     assert _turns(db) == 3
+
+
+def test_restore_latest_takes_the_newest_snapshot_and_refuses_a_named_one(tmp_path, capsys):
+    db = _store_with_turns(tmp_path / "m.db", 2)
+    dest = tmp_path / "bk"
+    old = dest / "memware-20200101-000000.db"
+    bk.snapshot(db, dest).rename(old)
+    _store_with_turns(tmp_path / "m2.db", 3)
+    new = bk.snapshot(tmp_path / "m2.db", dest)
+    assert main(["config", "backup.dest", str(dest)]) == 0
+    capsys.readouterr()
+
+    assert main(["--db", str(db), "--json", "restore", "--latest"]) == 0
+    assert json.loads(capsys.readouterr().out)["restored_from"] == str(new)
+    assert _turns(db) == 3
+    with pytest.raises(SystemExit) as e:
+        main(["--db", str(db), "restore", "--latest", "--from", str(old)])
+    assert e.value.code == 2 and "not allowed with" in capsys.readouterr().err
+    assert _turns(db) == 3
+
+
+def test_every_restore_command_the_docs_and_messages_show_is_accepted():
+    root = Path(__file__).parent.parent
+    files = [root / "README.md", *root.glob("docs/*.md"), *root.glob("src/memware/**/*.py")]
+    shown = {
+        flags.strip()
+        for f in files
+        for flags in re.findall(
+            r"memware restore((?: +--[a-z-]+(?: +[~/][^\s`]+| +[A-Z]+\b)?)*)", f.read_text("utf-8")
+        )
+    }
+    man = (root / "docs" / "memware.1").read_text("utf-8")
+    man = man.split(".TP\n.B restore\nRestore the store")[1].split(".TP")[0]
+    in_man = {f.replace("\\-", "-") for f in re.findall(r"\\-\\-[a-z]+", man)}
+    assert "--latest" in shown and in_man == {"--from", "--latest", "--dest"}
+    shown |= {f if f == "--latest" else f"{f} X" for f in in_man}
+    for flags in shown:
+        build_parser().parse_args(["restore", *flags.split()])
 
 
 def test_restore_finds_the_destination_in_the_config(tmp_path, capsys):

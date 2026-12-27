@@ -508,13 +508,14 @@ Examples:
   memware backup             snapshot + transcript mirror to backup.dest
   memware restore --latest   after a wipe (never re-backfill)
 ===== memware restore --help =====
-usage: memware restore [-h] [--from FILE] [--dest DIR]
+usage: memware restore [-h] [--from FILE | --latest] [--dest DIR]
 
 replace the store with a snapshot (the current store is saved aside first)
 
 options:
   -h, --help   show this help message and exit
   --from FILE  snapshot file (default: latest in backup.dest) (default: None)
+  --latest     the newest snapshot; same as without --from (default: False)
   --dest DIR   backup destination to pick the latest from (default: None)
 ===== memware setup --help =====
 usage: memware setup [-h] [--yes]
