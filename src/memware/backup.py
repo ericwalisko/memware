@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 import time
 from collections.abc import Callable
 from contextlib import closing
@@ -388,6 +389,15 @@ def list_restore_partials(store_path: str | os.PathLike[str]) -> list[Path]:
     )
 
 
+def _not_damage(e: sqlite3.DatabaseError) -> bool:
+    """Whether SQLite failed for a reason outside the store's content, such as a lock or a full
+    disk. A restore stops there; a damaged store is what it is for."""
+    return isinstance(e, sqlite3.OperationalError) and e.sqlite_errorcode & 0xFF not in (
+        sqlite3.SQLITE_ERROR,
+        sqlite3.SQLITE_IOERR,
+    )
+
+
 def _set_aside(store: Path, wanted: Path) -> tuple[Path, bool]:
     """Copy the store to ``wanted``, or to a numbered name beside it if that one is taken. Returns
     the copy and whether SQLite could read the store.
@@ -411,18 +421,18 @@ def _set_aside(store: Path, wanted: Path) -> tuple[Path, bool]:
                     create_private(f"{copy}{suffix}")
                 shutil.copyfile(f"{store}{suffix}", f"{copy}{suffix}")
                 saved.append(suffix)
-        create_private(tmp)
-        with closing(sqlite3.connect(store, timeout=RESTORE_WAIT_MS / 1000)) as con:
-            try:
-                con.execute("VACUUM INTO ?", (str(tmp),))
-            except sqlite3.DatabaseError as e:
-                if isinstance(e, sqlite3.OperationalError) and e.sqlite_errorcode & 0xFF not in (
-                    sqlite3.SQLITE_ERROR,
-                    sqlite3.SQLITE_IOERR,
-                ):
-                    raise  # locked or out of disk, not damaged: the restore must not go on
-                damaged = True
-                shutil.copyfile(store, copy)
+        # SQLite reads an empty store as an empty database, and deletes the log beside it.
+        damaged = not _size(store) and any(_size(Path(f"{copy}{suffix}")) for suffix in saved)
+        if not damaged:
+            create_private(tmp)
+            with closing(sqlite3.connect(store, timeout=RESTORE_WAIT_MS / 1000)) as con:
+                try:
+                    con.execute("VACUUM INTO ?", (str(tmp),))
+                except sqlite3.DatabaseError as e:
+                    if _not_damage(e):
+                        raise
+                    damaged = True
+                    shutil.copyfile(store, copy)
         if damaged:
             for suffix in saved:
                 _flush(Path(f"{copy}{suffix}"))
@@ -432,10 +442,11 @@ def _set_aside(store: Path, wanted: Path) -> tuple[Path, bool]:
             os.replace(tmp, copy)
         _flush(copy)  # to disk before the store is touched
     except BaseException:
-        for suffix in saved if damaged else ():
-            if not Path(f"{store}{suffix}").exists():
-                os.replace(f"{copy}{suffix}", f"{store}{suffix}")
-        _discard(copy)
+        with contextlib.suppress(OSError):  # a log that cannot go back stays beside the copy
+            for suffix in saved if damaged else ():
+                if not Path(f"{store}{suffix}").exists():
+                    shutil.move(f"{copy}{suffix}", f"{store}{suffix}")
+            _discard(copy)
         raise
     finally:
         _discard(tmp)
@@ -476,9 +487,19 @@ def _put_in_place(snap: Path, store: Path) -> None:
     try:
         _write_into(snap, tmp)
         _flush(tmp)
-        for suffix in (*_LOGS, "-shm"):
-            Path(f"{store}{suffix}").unlink(missing_ok=True)
-        os.replace(tmp, store)
+        try:
+            for suffix in (*_LOGS, "-shm"):
+                Path(f"{store}{suffix}").unlink(missing_ok=True)
+            os.replace(tmp, store)
+        except PermissionError as e:
+            if sys.platform != "win32":
+                raise
+            raise PermissionError(  # Windows deletes no file that is open, the log first of all
+                e.errno,
+                "a damaged store is in use: close Claude Code and other memware clients, "
+                "then restore again",
+                str(store),
+            ) from e
     finally:
         _discard(tmp)
 
@@ -543,8 +564,13 @@ def _restore_locked(snap: Path, store: Path, backup_of_current: Path, state: Pat
         _set_watermark(state, min(live, reflected))
     try:
         if readable:
-            _write_into(snap, store)
-        else:
+            try:
+                _write_into(snap, store)
+            except sqlite3.OperationalError:
+                raise  # locked, or out of disk
+            except sqlite3.DatabaseError:  # a file cut short by free pages: read, but not written
+                readable = False
+        if not readable:
             _put_in_place(snap, store)
     except BaseException:
         if live is not None:  # the store is as it was, so its watermark is too
