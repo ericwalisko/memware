@@ -260,10 +260,14 @@ def test_regions_are_batched_across_sessions_by_the_providers_chunk(db, monkeypa
     assert "[1] " in prov.prompts[0] and "[2] " in prov.prompts[0]
 
 
-def test_small_chunks_mean_more_calls(db, monkeypatch):
-    prov = stub(monkeypatch, [[KEEP_ENGINE], [{**KEEP_PROXY, "n": 2}]], chunk=1)
+def test_small_chunks_mean_more_calls_each_numbered_from_1(db, monkeypatch, capsys):
+    """A model shown [9] to [16] tends to answer 1 to 8, which are another call's excerpts."""
+    prov = stub(monkeypatch, [[KEEP_ENGINE], [{**KEEP_PROXY, "n": 1}]], chunk=1)
     assert main(["--db", db, "derive"]) == 0
     assert prov.usage.calls == 2
+    assert all(p.startswith("[1] ") for p in prov.prompts)
+    out = capsys.readouterr().out
+    assert "0.11.0" in out and "127.0.0.1:3119" in out
 
 
 # ── dry run, apply, and the watermark ───────────────────────────────────
@@ -454,7 +458,7 @@ def test_a_crash_between_the_beliefs_and_the_watermark_is_retried_without_double
         m.setattr(md, "save_state", full)
         assert _derive(db, state, "--apply") == md.EXIT_FAIL
     assert beliefs(db) == ["0.11.0"] and not state.exists()
-    stub(monkeypatch, [[KEEP_ENGINE], [KEEP_PROXY]], chunk=1)
+    stub(monkeypatch, [[KEEP_ENGINE], [{**KEEP_PROXY, "n": 1}]], chunk=1)
     assert _derive(db, state, "--apply") == 0
     assert beliefs(db) == ["0.11.0", "127.0.0.1:3119"]
     assert json.loads(state.read_text())["watermark"] == 4
