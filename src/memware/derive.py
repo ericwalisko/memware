@@ -748,14 +748,19 @@ def parse_model_json(raw: str) -> list[Any]:
     raise ValueError(f"no usable JSON in model output: {raw[:200]!r}")
 
 
-def _call_chunk(provider: Any, chunk: list[str], offset: int, verbose: bool = False) -> list[Any]:
-    numbered = "\n\n".join(f"[{offset + i + 1}] {r}" for i, r in enumerate(chunk))
+def _call_chunk(
+    provider: Any, chunk: list[str], verbose: bool = False
+) -> dict[int, dict[str, Any]]:
+    """The model's answers by excerpt, numbered from 1 in every call: a model tends to start
+    there whatever number it is shown, and its answers would land on another call's excerpts."""
+    numbered = "\n\n".join(f"[{i}] {r}" for i, r in enumerate(chunk, 1))
     for attempt in (1, 2):
         try:
-            answers = parse_model_json(provider.complete(SYSTEM, numbered))
+            items = parse_model_json(provider.complete(SYSTEM, numbered))
+            by_n = {i["n"]: i for i in items if isinstance(i, dict) and isinstance(i.get("n"), int)}
+            answers = {n: item for n, item in by_n.items() if 1 <= n <= len(chunk)}
             # Prose that cites excerpt [1] parses as the list [1], which answers nothing.
-            asked = range(offset + 1, offset + len(chunk) + 1)
-            if answers and not any(isinstance(a, dict) and a.get("n") in asked for a in answers):
+            if items and not answers:
                 raise ValueError("the reply answers none of the excerpts it was asked about")
             return answers
         except (ProviderUnavailable, ProviderConfigError):
@@ -790,7 +795,7 @@ def derive_triples(
     size = int(getattr(provider, "chunk", 8))
     for off in range(0, len(regions), size):
         try:
-            answers = _call_chunk(provider, regions[off : off + size], off, verbose)
+            answers = _call_chunk(provider, regions[off : off + size], verbose)
         except ExtractionIncomplete as e:
             if incomplete is None:
                 raise
@@ -798,9 +803,7 @@ def derive_triples(
             incomplete.append(e)
             regions = regions[:off]
             break
-        for it in answers:
-            if isinstance(it, dict) and isinstance(it.get("n"), int):
-                by_n[it["n"]] = it
+        by_n.update({off + n: it for n, it in answers.items()})
     out: list[tuple[int, dict[str, str] | None, str | None]] = []
     for i, region in enumerate(regions, 1):
         item = by_n.get(i)
