@@ -331,7 +331,15 @@ def beliefs(db: str) -> list[str]:
         return [r[0] for r in s.conn.execute("SELECT value FROM belief ORDER BY id")]
 
 
-@pytest.mark.parametrize("failure", ["network", "http-500", "unusable-reply"])
+UNUSABLE = {
+    "prose": "I found no facts here.",
+    "prose-citing-an-excerpt": "Excerpt [1] is a task instruction, so nothing in it is durable.",
+    "numbers-as-text": '[{"n": "1", "keep": false}]',
+    "other-excerpts": '[{"n": 99, "keep": false}]',
+}
+
+
+@pytest.mark.parametrize("failure", ["network", "http-500", *UNUSABLE])
 def test_a_provider_failure_fails_the_run_and_advances_nothing(db, tmp_path, monkeypatch, failure):
     import urllib.error
 
@@ -340,7 +348,7 @@ def test_a_provider_failure_fails_the_run_and_advances_nothing(db, tmp_path, mon
             raise urllib.error.URLError("connection refused")
         if failure == "http-500":
             raise urllib.error.HTTPError(req.full_url, 500, "Server Error", {}, None)
-        reply = {"choices": [{"message": {"content": "I found no facts here."}}]}
+        reply = {"choices": [{"message": {"content": UNUSABLE[failure]}}]}
         return io.BytesIO(json.dumps(reply).encode())
 
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")

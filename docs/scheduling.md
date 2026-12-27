@@ -205,8 +205,8 @@ environment, as for the model). The levels are `low`, `medium`, `high`, `xhigh` 
 - A call that fails twice (`1`) stops the run. With `--apply`, what was read before it is
   written and the watermark stops just before the first unread turn, so the next run retries
   from there. An excerpt the model can never answer holds the watermark at that point:
-  `memware stats` shows the failure, `--chunk 1 --verbose` shows the error, and
-  `--since <turn id>` moves past it.
+  `memware stats` shows the failure, `--chunk 1 --verbose` shows the error, `--plan` lists
+  the excerpt first, with its turn id, and `--since <turn id>` moves past it.
 - The `claude -p` the default provider spawns loads your plugins, memware's among them. It
   runs with `MEMWARE_HOOKS_OFF=1` and `MEMWARE_NO_CAPTURE=1`, so memware's hooks in it
   start no derive, sync or backup of their own, inject nothing into the extraction prompt
