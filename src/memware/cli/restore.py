@@ -36,14 +36,21 @@ def cmd_restore(a: argparse.Namespace) -> int:
     except bk.InvalidSnapshot as e:
         print(f"{e}; nothing changed. Pick another with --from FILE", file=sys.stderr)
         return 2
+    except bk.RestoreUnfinished as e:
+        print(e, file=sys.stderr)
+        return 2
     except (bk.StoreInUse, sqlite3.OperationalError) as e:  # in use, or the disk is full
         print(f"restore failed, the store is as it was: {e}", file=sys.stderr)
         return 2
     except OSError as e:  # a full disk, or a file another program holds
         print(f"restore failed: {e}", file=sys.stderr)
         return 2
-    with Store(a.db) as s:
-        stats = s.stats()
+    try:
+        with Store(a.db) as s:
+            stats = s.stats()
+    except (OSError, sqlite3.Error) as e:
+        print(bk.RestoreUnfinished(prev, e), file=sys.stderr)
+        return 2
     _out({"restored_from": snap, "previous_store_saved_to": str(prev), **stats}, a.json)
     return 0
 

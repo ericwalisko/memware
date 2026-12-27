@@ -240,6 +240,75 @@ def test_a_crash_before_the_store_is_replaced_never_leaves_the_watermark_high(
     assert seen == [1]
 
 
+def _restorable(tmp_path: Path, *, live: int, saved: int) -> tuple[Path, Path]:
+    """A store with three turns and a snapshot of its first, with a watermark for each."""
+    db = tmp_path / "s.db"
+    with Store(db) as s:
+        _add(s, 1, "one")
+    _derived_to(db, saved)
+    snap = bk.snapshot(db, tmp_path / "backups")
+    with Store(db) as s:
+        _add(s, 2, "two")
+        _add(s, 3, "three")
+    _derived_to(db, live)
+    return db, snap
+
+
+def test_ctrl_c_once_the_store_is_replaced_leaves_the_watermark_low(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Python raises it after the SQLite call that commits the copy, so the new store is there."""
+    db, snap = _restorable(tmp_path, live=3, saved=1)
+    copy = bk._write_into
+
+    def interrupted(src: Path, dst: Path) -> None:
+        copy(src, dst)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(bk, "_write_into", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        bk.restore(snap, db)
+    with Store(db) as s:
+        assert _add(s, 2, "new evidence") > _watermark(db)
+
+
+def test_a_higher_saved_watermark_waits_until_the_store_is_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    db, snap = _restorable(tmp_path, live=1, saved=3)
+    copy, seen = bk._write_into, []
+
+    def look(src: Path, dst: Path) -> None:
+        seen.append(_watermark(db))
+        copy(src, dst)
+
+    monkeypatch.setattr(bk, "_write_into", look)
+    bk.restore(snap, db)
+    assert seen == [1] and _watermark(db) == 3
+
+
+def test_an_upgrade_that_fails_after_the_store_is_replaced_says_so_and_names_the_old_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    db, _ = _restorable(tmp_path, live=3, saved=1)
+    old = tmp_path / "memware-20260101-000000.db"
+    _version_3_store(old, ["from the older memware"])
+
+    def full(self: Store) -> None:
+        raise sqlite3.OperationalError("database or disk is full")
+
+    with monkeypatch.context() as m:
+        m.setattr(Store, "_stop_reusing_turn_ids", full)
+        assert main(["--db", str(db), "restore", "--from", str(old)]) == 2
+    err = capsys.readouterr().err
+    (safety,) = tmp_path.glob("s.pre-restore-*.db")
+    assert "disk is full" in err and safety.name in err and "as it was" not in err
+    assert _watermark(db) == 0  # nothing in the snapshot is cited, so all of it is read again
+    with Store(db) as s:  # the next open finishes the upgrade
+        assert [r[0] for r in s.conn.execute("SELECT text FROM turn")] == ["from the older memware"]
+        assert s.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
 def test_a_restore_waits_for_no_derive_and_says_one_is_running(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):

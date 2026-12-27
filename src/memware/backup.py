@@ -371,6 +371,18 @@ def _set_watermark(state: Path, watermark: int) -> None:
     derive.save_state(state, {**derive.load_state(state), "watermark": watermark})
 
 
+class RestoreUnfinished(RuntimeError):
+    """The snapshot replaced the store, and a step after that failed."""
+
+    def __init__(self, previous: Path, why: Exception) -> None:
+        kept = f"The store it replaced is saved in {previous}: keep that file. "
+        super().__init__(
+            f"the snapshot is in place, but a step after that failed: {why}. "
+            f"{kept if previous.exists() else ''}"
+            "Once the cause is fixed, `memware stats` finishes the upgrade of the store"
+        )
+
+
 class StoreInUse(RuntimeError):
     """A derive is running on the store a restore would replace."""
 
@@ -525,7 +537,9 @@ def restore(snapshot_path: str | os.PathLike[str], store_path: str | os.PathLike
 
     Raises :class:`InvalidSnapshot` for an empty or broken file, :class:`StoreInUse` while a
     derive runs, and sqlite3.OperationalError when the store stays locked for
-    :data:`RESTORE_WAIT_MS`. In each case the store and its watermark are untouched."""
+    :data:`RESTORE_WAIT_MS`. In each case the store and its watermark are untouched. Raises
+    :class:`RestoreUnfinished` when the store was replaced and what follows failed; the watermark
+    is then low, so derive reads some turns again."""
     from memware import derive
 
     snap = Path(snapshot_path).expanduser()
@@ -581,14 +595,17 @@ def _restore_locked(snap: Path, store: Path, backup_of_current: Path, state: Pat
                 readable = False
         if not readable:
             _put_in_place(snap, store)
-    except BaseException:
+    except Exception:  # not Ctrl-C, which Python raises once SQLite has committed the copy
         if live is not None:  # the store is as it was, so its watermark is too
             _set_watermark(state, live)
         raise
-    tighten_store(store)
-    if issued:
-        with Store(store) as restored:
-            restored.reserve_turn_ids(issued)
-    if saved is not None:  # the restored ledger reflects exactly this, higher or lower
-        _set_watermark(state, saved)
+    try:
+        tighten_store(store)
+        if issued:
+            with Store(store) as restored:  # which upgrades an older memware's snapshot
+                restored.reserve_turn_ids(issued)
+        if saved is not None:  # the restored ledger reflects exactly this, higher or lower
+            _set_watermark(state, saved)
+    except (OSError, sqlite3.Error) as e:
+        raise RestoreUnfinished(backup_of_current, e) from e
     return backup_of_current

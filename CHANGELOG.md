@@ -8,7 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Upgrade notes
 - **The first open after upgrading rebuilds the `turn` table** (schema version 4). Every row keeps
-  its id. It needs free disk space for a second copy of the turns while it runs.
+  its id. It needs free disk space for a second copy of the turns while it runs. Run `memware
+  stats` once after upgrading, so that it is not left to the prompt hook, which has 10 seconds.
 - **Turns already given a reused id cannot be detected.** If `derive` may have skipped some,
   `memware derive --since 0 --apply` reads from the start. A capped run prints the `--since N`
   that reads on, so repeat with it until a run is not capped.
@@ -21,7 +22,7 @@ All notable changes to this project are documented here. The format follows
 - **`restore` takes the derive watermark back with the store.** Each snapshot now has a
   `.derive.json` beside it. For a snapshot without one, `derive` reads again from the highest turn
   its beliefs cite. `restore` refuses while a derive runs. A `--state` file of your own is not
-  touched.
+  touched. If the store was replaced and a later step fails, it says so and names the safety copy.
 - **A failed snapshot is no longer published as a backup.** `backup` writes to a temp file, checks
   it, then renames it to `memware-<stamp>.db`; a failure removes the temp file. `restore` refuses
   an empty or broken file and leaves the store as it was. An empty `memware-*.db` an older version
