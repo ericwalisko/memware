@@ -723,9 +723,11 @@ def validate(item: dict[str, Any], region: str) -> tuple[dict[str, str] | None, 
     return {"subject": subject, "relation": relation, "value": value}, None
 
 
-_NOT_AN_ARRAY = re.compile(r"\w\[\s*\]|^\s*[-*+] +\[\] +\S|\[ +\] +\S", re.MULTILINE)
-"""Empty brackets that are not the empty answer: ``items[]`` in code, a ``- [ ] run the tests``
-checkbox. Narrow on purpose: a model may write a sentence around a plain ``[]``, and refusing that
+_NOT_AN_ARRAY = re.compile(
+    r"(?<=[^\W_])(?<!json)\[\s*\]|^\s*[-*+] +\[\] +\S|\[ +\] +\S", re.MULTILINE
+)
+"""Empty brackets that are not the empty answer: ``items[]`` in code (but not a fence's
+``json[]``), a ``- [ ] run the tests`` checkbox. Narrow on purpose: a model may write a sentence around a plain ``[]``, and refusing that
 would hold the watermark at excerpts it did read."""
 
 
@@ -1453,7 +1455,7 @@ def _run_locked(a: argparse.Namespace, db: str, sp: Path, state: dict[str, Any],
         moved = head > before if failed else head >= before
         say(f"watermark   : {'advanced to' if moved else 'stays at'} {max(head, before)}")
         if failed and head < before:  # a --since run: the next plain one starts past these
-            say(f"retry       : --since {head}")
+            say(f"retry       : --since {head}   (nothing past turn {head} was written)")
         say("review      : memware review list   (conflicts wait there, nothing was overwritten)")
     else:
         say("watermark   : NOT advanced (dry run)")

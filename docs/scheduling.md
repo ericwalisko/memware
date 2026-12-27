@@ -209,6 +209,8 @@ environment, as for the model). The levels are `low`, `medium`, `high`, `xhigh` 
   --verbose` until the watermark stops moving: that reads everything before the excerpt and shows
   the error. Then `memware derive --plan` lists the excerpt's turn first, with its id, and
   `memware derive --apply --since <turn id>` moves past that turn, including its other excerpts.
+  A failed run that was given `--since` can leave the watermark where it was and print a `retry`
+  line instead: repeat with that `--since` until it stops moving, and give it to `--plan` too.
 - The `claude -p` the default provider spawns loads your plugins, memware's among them. It
   runs with `MEMWARE_HOOKS_OFF=1` and `MEMWARE_NO_CAPTURE=1`, so memware's hooks in it
   start no derive, sync or backup of their own, inject nothing into the extraction prompt

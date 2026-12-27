@@ -46,8 +46,9 @@ All notable changes to this project are documented here. The format follows
   exits 1 and records `last_failure`. With `--apply` it keeps what was read before the failed
   call and stops the watermark just before the first unread turn. Turns already skipped this
   way are not found again on their own: `memware derive --apply --since <turn id>` re-reads them.
-- **`derive` no longer takes a checkbox for an empty answer.** A reply in prose that quoted
-  `- [ ] run the tests` or `items[]` counted as "nothing found", so its excerpts were passed unread.
+- **`derive` no longer takes a quoted checkbox for an empty answer.** A reply in prose with
+  `- [ ] run the tests` or `items[]` in it counted as "nothing found", so its excerpts were passed
+  unread.
   It now fails the call like any other unusable reply. A plain `[]` still counts.
 - A `derive --since` run that fails no longer files facts its suggested retry reads again, which
   could open the same review twice.

@@ -271,9 +271,11 @@ def test_empty_brackets_in_prose_are_not_an_answer(reply):
         "Nothing durable - [] for both excerpts.",
         "[]\n\nBoth excerpts are snapshots.",
         "Here is the result:\n```json\n[]\n```\nNothing qualified.",
+        "Here is the result:\n```json[]```",
+        "Nothing durable: _[]_",
     ],
 )
-def test_a_plain_empty_array_is_an_answer_whatever_prose_is_around_it(reply):
+def test_a_plain_empty_array_is_an_answer_with_prose_around_it(reply):
     assert md.parse_model_json(reply) == []
 
 
