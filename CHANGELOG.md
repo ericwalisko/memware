@@ -26,6 +26,8 @@ All notable changes to this project are documented here. The format follows
   `.derive.json` beside it. For a snapshot without one, `derive` reads again from the highest turn
   its beliefs cite. `restore` refuses while a derive runs. A `--state` file of your own is not
   touched. If the store was replaced and a later step fails, it says so and names the safety copy.
+- **`memware restore --latest` works.** The README, the backup guide, the man page and memware's
+  own messages name it, but the option did not exist. It is what plain `memware restore` does.
 - **A failed snapshot is no longer published as a backup.** `backup` writes to a temp file, checks
   it, then renames it to `memware-<stamp>.db`; a failure removes the temp file. `restore` refuses
   an empty or broken file and leaves the store as it was. An empty `memware-*.db` an older version

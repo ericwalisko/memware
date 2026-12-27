@@ -57,11 +57,16 @@ def cmd_restore(a: argparse.Namespace) -> int:
 
 def register(add: AddCommand) -> None:
     s = add("restore", "replace the store with a snapshot (the current store is saved aside first)")
-    s.add_argument(
+    which = s.add_mutually_exclusive_group()
+    which.add_argument(
         "--from",
         dest="from_file",
         metavar="FILE",
         help="snapshot file (default: latest in backup.dest)",
+    )
+    # Never read: without --from, cmd_restore takes the newest snapshot anyway.
+    which.add_argument(
+        "--latest", action="store_true", help="the newest snapshot; same as without --from"
     )
     s.add_argument("--dest", metavar="DIR", help="backup destination to pick the latest from")
     s.set_defaults(fn=cmd_restore)
