@@ -106,6 +106,34 @@ def test_an_older_memware_opening_an_upgraded_store_still_reuses_no_id(tmp_path:
         assert s.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
+@pytest.mark.parametrize("made_up", [2**63 - 1, 10**20], ids=["last-id", "too-big"])
+def test_a_made_up_citation_does_not_use_up_the_ids(tmp_path: Path, made_up: int):
+    db = tmp_path / "v3.db"
+    _version_3_store(db, ["one"], cites=made_up)
+    with Store(db) as s:
+        assert _add(s, 2, "two") == 2
+
+
+def test_an_upgrade_that_runs_out_of_space_says_so_and_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    db = tmp_path / "v3.db"
+    _version_3_store(db, ["x" * 20_000])
+
+    def no_room(self: Store, from_version: int) -> None:
+        pages = self.conn.execute("PRAGMA page_count").fetchone()[0]
+        self.conn.execute(f"PRAGMA max_page_count={pages}")
+
+    with monkeypatch.context() as m:
+        m.setattr(Store, "_safety_snapshot", no_room)
+        with pytest.raises(sqlite3.OperationalError, match="full"):
+            Store(db)
+    conn = sqlite3.connect(db)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("SELECT length(text) FROM turn").fetchall() == [(20_000,)]
+    conn.close()
+
+
 def test_a_failed_upgrade_leaves_version_3_and_the_next_open_finishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

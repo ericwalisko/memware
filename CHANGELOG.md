@@ -8,8 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Upgrade notes
 - **The first open after upgrading rebuilds the `turn` table** (schema version 4). Every row keeps
-  its id. It needs free disk space for a second copy of the turns while it runs. Run `memware
-  stats` once after upgrading, so that it is not left to the prompt hook, which has 10 seconds.
+  its id. While it runs it needs free disk space of about 1.2 times the store's size, and as much as
+  the store again for the snapshot it takes first if your backup folder is on the same disk. The
+  store file is about 1.4 times as large afterwards, and new turns use that space. A 200 MB test
+  store took about a second. Run `memware stats` once after upgrading, so that it is not left to
+  the prompt hook, which has 10 seconds.
 - **Turns already given a reused id cannot be detected.** If `derive` may have skipped some,
   `memware derive --since 0 --apply` reads from the start. A capped run prints the `--since N`
   that reads on, so repeat with it until a run is not capped.

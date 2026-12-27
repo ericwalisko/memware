@@ -347,7 +347,8 @@ class Store:
                 self._stop_reusing_turn_ids()
             self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         except BaseException:
-            self.conn.execute("ROLLBACK")
+            if self.conn.in_transaction:  # SQLite has rolled back by itself on some full disks
+                self.conn.execute("ROLLBACK")
             raise
         finally:
             if self.conn.in_transaction:
