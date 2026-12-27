@@ -8,6 +8,8 @@ captured atomically even while the store is in WAL mode and being written.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import os
 import re
 import shutil
@@ -15,6 +17,7 @@ import sqlite3
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
+from uuid import uuid4
 
 from memware.fsperm import create_private, private_dir, tighten, tighten_store
 from memware.ingest import (
@@ -34,6 +37,39 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+class InvalidSnapshot(ValueError):
+    """A file that is not a complete snapshot: empty, truncated, or not a database."""
+
+
+def _unusable(path: Path) -> str | None:
+    """Why ``path`` cannot serve as a snapshot, or None if it can."""
+    try:
+        con = sqlite3.connect(str(path))
+        try:
+            # SQLite reads an empty file as an empty database, which passes quick_check.
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+                return "it holds no tables"
+            verdict = str(con.execute("PRAGMA quick_check(1)").fetchone()[0])
+        finally:
+            con.close()
+    except sqlite3.DatabaseError as e:
+        return str(e)
+    return None if verdict == "ok" else verdict
+
+
+def _flush(path: Path) -> None:
+    """Force ``path`` to the disk. ``VACUUM INTO`` does not, so a power loss just after the rename
+    could leave the snapshot's name on a file whose content never arrived."""
+    fd = os.open(path, os.O_RDWR)  # Windows flushes only a handle it could write through
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        if e.errno not in (errno.EINVAL, errno.ENOTSUP):  # a filesystem that has no fsync
+            raise
+    finally:
+        os.close(fd)
+
+
 def snapshot(store_path: str | os.PathLike[str], dest_dir: str | os.PathLike[str]) -> Path:
     """Write a consistent snapshot of the store into ``dest_dir``; return its path."""
     src = Path(store_path).expanduser()
@@ -41,23 +77,59 @@ def snapshot(store_path: str | os.PathLike[str], dest_dir: str | os.PathLike[str
         raise FileNotFoundError(f"no store at {src}")
     dest = private_dir(Path(dest_dir).expanduser())
     out = dest / f"memware-{_now().strftime('%Y%m%d-%H%M%S')}.db"
-    create_private(out)  # VACUUM INTO fills an empty file and keeps its 0600 (memware.fsperm)
-    con = sqlite3.connect(str(src))
+    # Built under a name list_snapshots() does not match, and renamed to ``out`` only once it is
+    # complete and checked, so a failure never leaves a file that passes for a backup.
+    tmp = dest / f".{out.name}.{uuid4().hex}.mw-tmp"
     try:
-        con.execute("VACUUM INTO ?", (str(out),))  # atomic, self-contained, WAL-safe
+        create_private(tmp)  # VACUUM INTO fills an empty file and keeps its 0600 (memware.fsperm)
+        con = sqlite3.connect(str(src))
+        try:
+            con.execute("VACUUM INTO ?", (str(tmp),))  # self-contained, WAL-safe
+        finally:
+            con.close()
+        why = _unusable(tmp)
+        if why:
+            raise InvalidSnapshot(f"snapshot of {src} is not usable: {why}")
+        tighten(tmp)
+        _flush(tmp)
+        os.replace(tmp, out)
     finally:
-        con.close()
-    tighten(out)
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            Path(f"{tmp}{suffix}").unlink(missing_ok=True)
     return out
 
 
 def list_snapshots(dest_dir: str | os.PathLike[str]) -> list[Path]:
-    """Snapshots in ``dest_dir``, newest first (by the timestamp in the filename)."""
+    """Snapshots in ``dest_dir``, newest first (by the timestamp in the filename). An empty file
+    under a snapshot's name is not one: see :func:`list_partials`."""
     dest = Path(dest_dir).expanduser()
     if not dest.exists():
         return []
-    snaps = [p for p in dest.glob(SNAPSHOT_GLOB) if _SNAPSHOT_RE.search(p.name)]
+    snaps = [p for p in dest.glob(SNAPSHOT_GLOB) if _SNAPSHOT_RE.search(p.name) and _size(p)]
     return sorted(snaps, key=lambda p: p.name, reverse=True)
+
+
+def _size(p: Path) -> int:
+    """Bytes in ``p``; 0 when it is gone, as when another process just pruned it."""
+    try:
+        return p.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def list_partials(dest_dir: str | os.PathLike[str]) -> list[Path]:
+    """What is left of snapshots that never finished: the temp files of a killed process, which runs
+    no cleanup, and the empty ``memware-*.db`` an older memware left when it failed. The temp files
+    can hold transcript text, so ``nuke`` deletes them, ``scan`` reads them and
+    :func:`apply_retention` clears old ones."""
+    dest = Path(dest_dir).expanduser()
+    empty = [p for p in dest.glob(SNAPSHOT_GLOB) if _SNAPSHOT_RE.search(p.name) and not _size(p)]
+    return sorted([*dest.glob(".memware-*.mw-tmp*"), *empty])
+
+
+PARTIAL_KEEP_HOURS = 24.0
+"""How long :func:`apply_retention` leaves an unfinished snapshot alone. One this old belongs to no
+running backup, on this machine or on another that shares the destination."""
 
 
 def _stamp(p: Path) -> datetime:
@@ -88,11 +160,18 @@ def apply_retention(dest_dir: str | os.PathLike[str], keep_days: list[int]) -> l
     pass it crosses into the next band and stays kept, i.e. the same file serves as the ~1-,
     then ~3-, ~7-, ~14-day-old. Everything else, and anything older than the largest tier,
     is pruned. Result: always a ~1-day-old, roughly one per tier (they drift; that's fine),
-    and a bounded pile of ~len(keep_days)+1. Returns the deleted paths."""
+    and a bounded pile of ~len(keep_days)+1. Unfinished snapshots (:func:`list_partials`) go once
+    they are :data:`PARTIAL_KEEP_HOURS` old. Returns the deleted paths."""
+    now = _now()
+    deleted = []
+    for p in list_partials(dest_dir):
+        with contextlib.suppress(OSError):  # gone, or held open: the next backup tries again
+            if now.timestamp() - p.stat().st_mtime > PARTIAL_KEEP_HOURS * 3600:
+                p.unlink()
+                deleted.append(p)
     snaps = list_snapshots(dest_dir)  # newest first
     if not snaps:
-        return []
-    now = _now()
+        return deleted
     days = sorted(set(int(d) for d in keep_days))
     keep: set[Path] = {snaps[0]}  # always the freshest
     edges = [0.0, *[float(d) for d in days]]
@@ -100,7 +179,6 @@ def apply_retention(dest_dir: str | os.PathLike[str], keep_days: list[int]) -> l
         band = [p for p in snaps if lo < _age_days(p, now) <= hi]
         if band:
             keep.add(band[-1])  # oldest in the band (snaps are newest-first) -> promotes forward
-    deleted = []
     for p in snaps:
         if p not in keep:  # includes anything older than the largest tier
             p.unlink(missing_ok=True)
@@ -215,10 +293,14 @@ def mirror_transcripts(
 
 def restore(snapshot_path: str | os.PathLike[str], store_path: str | os.PathLike[str]) -> Path:
     """Replace the store with a snapshot, after safety-copying the current store aside.
-    Returns the path of the safety copy of the previous store (or a note if none existed)."""
+    Returns the path of the safety copy of the previous store (or a note if none existed).
+    Raises :class:`InvalidSnapshot`, with the store untouched, for an empty or broken file."""
     snap = Path(snapshot_path).expanduser()
     if not snap.exists():
         raise FileNotFoundError(f"no snapshot at {snap}")
+    why = _unusable(snap)
+    if why:
+        raise InvalidSnapshot(f"{snap} is not a usable snapshot: {why}")
     store = Path(store_path).expanduser()
     private_dir(store.parent)
     backup_of_current = store.with_suffix(f".pre-restore-{_now().strftime('%Y%m%d-%H%M%S')}.db")
