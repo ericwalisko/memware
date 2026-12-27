@@ -49,11 +49,18 @@ class InvalidSnapshot(ValueError):
 
 
 def _unusable(path: Path) -> str | None:
-    """Why ``path`` cannot serve as a snapshot, or None if it can."""
+    """Why ``path`` cannot serve as a snapshot, or None if it can. Read first and opened second:
+    SQLite deletes a log it finds beside a file that is empty or not a database, and beside a
+    safety copy that log is all there is."""
+    try:
+        with path.open("rb") as f:
+            if f.read(16) != b"SQLite format 3\0":
+                return "it is empty or not a database"
+    except OSError as e:
+        return str(e)
     try:
         con = sqlite3.connect(str(path))
         try:
-            # SQLite reads an empty file as an empty database, which passes quick_check.
             if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
                 return "it holds no tables"
             verdict = str(con.execute("PRAGMA quick_check(1)").fetchone()[0])
@@ -439,6 +446,8 @@ def _set_aside(store: Path, wanted: Path) -> tuple[Path, bool]:
         else:
             for suffix in _LOGS:  # their commits are in the copy, and SQLite would replay them
                 Path(f"{copy}{suffix}").unlink(missing_ok=True)
+            if _unusable(tmp):  # damage in a search index, or restore would refuse this copy
+                _mend_indexes(tmp)
             os.replace(tmp, copy)
         _flush(copy)  # to disk before the store is touched
     except BaseException:
@@ -451,7 +460,7 @@ def _set_aside(store: Path, wanted: Path) -> tuple[Path, bool]:
     finally:
         _discard(tmp)
     for suffix in saved if damaged else ():
-        if not Path(f"{store}{suffix}").exists():
+        if create_private(f"{store}{suffix}"):
             shutil.copyfile(f"{copy}{suffix}", f"{store}{suffix}")
     return copy, not damaged
 
