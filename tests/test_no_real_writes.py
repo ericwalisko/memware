@@ -3,6 +3,7 @@
 The write is tried for real, in a child process whose home is an invented one, so even without the guard nothing real is
 within reach. scripts/no_real_writes.py says what it refuses and what it cannot see."""
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -112,3 +113,12 @@ def test_each_way_to_write_there_is_refused_on_this_system(tmp_path, way):
         changed = target.read_text() != "before" or (home / "real.json.db").exists()
         assert changed != guarded, r.stdout + r.stderr
         assert ("RealFolderWrite" in r.stderr) == guarded, r.stdout + r.stderr
+
+
+def test_the_guard_is_the_reviewed_file():
+    """The file is a copy, unedited: a change is reviewed where it has its home, then comes here with its new hash."""
+    with open(os.path.join(REPO, "scripts", "no_real_writes.py"), "rb") as f:
+        assert (
+            hashlib.sha256(f.read().replace(b"\r\n", b"\n")).hexdigest()
+            == "6c411ce47d5e827859d128550b38aca2411ffcaa59dff80a3325ba7f42baf6c6"
+        )
